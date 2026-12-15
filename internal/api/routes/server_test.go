@@ -4,22 +4,21 @@ package routes
 
 import (
 	"bytes"
-	"os"
-
 	"context"
 	"encoding/json"
 	"errors"
-	charmlog "github.com/charmbracelet/log"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	charmlog "github.com/charmbracelet/log"
 	"github.com/wimaha/TeslaBleHttpProxy/config"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/handlers"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
