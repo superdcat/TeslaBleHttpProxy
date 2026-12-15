@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/teslamotors/vehicle-command/pkg/connector/ble"
-	"github.com/teslamotors/vehicle-command/pkg/vehicle"
 	"github.com/wimaha/TeslaBleHttpProxy/config"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/logging"
@@ -75,7 +74,7 @@ func statusCommand(ctx context.Context, vin string) (*commands.Command, *models.
 func pushStatus(t *testing.T, bc *BleControl, ctx context.Context, vin string) *models.ApiResponse {
 	t.Helper()
 	response := models.NewApiResponse(ctx)
-	if err := bc.PushCommand(ctx, commands.ConnectionStatusCommand, vin, nil, response, false); err != nil {
+	if err := bc.PushCommand(commands.ConnectionStatusCommand, vin, nil, response, false); err != nil {
 		t.Fatal(err)
 	}
 	return response
@@ -312,7 +311,7 @@ func TestConnectionStatusOfConnectedVehicleIsOperated(t *testing.T) {
 	bc := newTestQueue()
 	bc.operatedBeacon = testBeacon() // as TryConnectToVehicle does
 	response := pushStatus(t, bc, context.Background(), testVIN)
-	_ = bc.PushCommand(context.Background(), "flash_lights", otherVIN, nil, nil, true) // ends the connection
+	_ = bc.PushCommand("flash_lights", otherVIN, nil, nil, true) // ends the connection
 
 	retry := bc.operateConnection(nil, flashLightsCommand(testVIN))
 
@@ -411,17 +410,17 @@ func TestConnectionStatusSequenceAfterConnectionEnds(t *testing.T) {
 	scanner := useFakeScanner(t)
 	scanner.beacon = testBeacon()
 	bc := newTestQueue()
-	tryConnectToVehicle = func(bc *BleControl, _ context.Context, command *commands.Command) (*ble.Connection, *vehicle.Vehicle, bool, error) {
+	tryConnectToVehicle = func(bc *BleControl, _ context.Context, command *commands.Command) (Car, bool, error) {
 		fake.connects = append(fake.connects, command.Command)
 		bc.operatedBeacon = testBeacon()
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 	first := flashLightsCommand(testVIN)
-	if _, _, _, err := tryConnectToVehicle(bc, context.Background(), first); err != nil || bc.operatedBeacon == nil {
+	if _, _, err := tryConnectToVehicle(bc, context.Background(), first); err != nil || bc.operatedBeacon == nil {
 		t.Fatal("the fake connection does not record the scan result")
 	}
 	operated := pushStatus(t, bc, context.Background(), testVIN)
-	_ = bc.PushCommand(context.Background(), "flash_lights", otherVIN, nil, nil, true) // ends the connection
+	_ = bc.PushCommand("flash_lights", otherVIN, nil, nil, true) // ends the connection
 
 	bc.operateConnection(nil, first)
 	assertAnswered(t, operated, operatedJSON)
@@ -469,7 +468,7 @@ func TestConnectionStatusWaitsForCommandInProgress(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the status is not served after the command")
 	}
-	_ = bc.PushCommand(context.Background(), "flash_lights", otherVIN, nil, nil, true) // ends the connection
+	_ = bc.PushCommand("flash_lights", otherVIN, nil, nil, true) // ends the connection
 	<-done
 	assertAnswered(t, response, operatedJSON)
 	if len(scanner.vins) != 0 {
@@ -497,13 +496,13 @@ func TestConnectionStatusServedInQueueOrder(t *testing.T) {
 				return testBeacon(), nil
 			}
 			previous := tryConnectToVehicle
-			tryConnectToVehicle = func(bc *BleControl, ctx context.Context, command *commands.Command) (*ble.Connection, *vehicle.Vehicle, bool, error) {
+			tryConnectToVehicle = func(bc *BleControl, ctx context.Context, command *commands.Command) (Car, bool, error) {
 				events = append(events, "connect:"+command.Command)
 				return previous(bc, ctx, command)
 			}
 			bc := newTestQueue()
 			for _, name := range tt.order {
-				if err := bc.PushCommand(context.Background(), name, testVIN, nil, models.NewApiResponse(context.Background()), name != commands.ConnectionStatusCommand); err != nil {
+				if err := bc.PushCommand(name, testVIN, nil, models.NewApiResponse(context.Background()), name != commands.ConnectionStatusCommand); err != nil {
 					t.Fatal(err)
 				}
 			}

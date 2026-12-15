@@ -32,6 +32,60 @@ var (
 	vehicleDataCacheMux sync.RWMutex
 )
 
+// bodyControllerCache keeps the last successful body_controller_state per VIN for the dashboard.
+// It is never used to answer body_controller_state itself.
+var (
+	bodyControllerCache    = make(map[string]*vehicleDataCacheEntry)
+	bodyControllerCacheMux sync.RWMutex
+)
+
+// cachedEntry is a cached response and when it was fetched.
+type cachedEntry struct {
+	Data      json.RawMessage `json:"data"`
+	UpdatedAt time.Time       `json:"updated_at"`
+}
+
+// latestVehicleData returns the last cached data of an endpoint, however old, or nil.
+func latestVehicleData(vin, endpoint string) *cachedEntry {
+	vehicleDataCacheMux.RLock()
+	defer vehicleDataCacheMux.RUnlock()
+	if e, ok := vehicleDataCache[generateVehicleDataCacheKey(vin, endpoint)]; ok {
+		return &cachedEntry{Data: e.data, UpdatedAt: e.timestamp}
+	}
+	return nil
+}
+
+// latestBodyControllerState returns the last successful body_controller_state, or nil.
+func latestBodyControllerState(vin string) *cachedEntry {
+	bodyControllerCacheMux.RLock()
+	defer bodyControllerCacheMux.RUnlock()
+	if e, ok := bodyControllerCache[vin]; ok {
+		return &cachedEntry{Data: e.data, UpdatedAt: e.timestamp}
+	}
+	return nil
+}
+
+// cachedVins returns every VIN with cached vehicle data or body controller state.
+func cachedVins() []string {
+	seen := map[string]bool{}
+	vehicleDataCacheMux.RLock()
+	for key := range vehicleDataCache {
+		vin, _, _ := strings.Cut(key, ":")
+		seen[vin] = true
+	}
+	vehicleDataCacheMux.RUnlock()
+	bodyControllerCacheMux.RLock()
+	for vin := range bodyControllerCache {
+		seen[vin] = true
+	}
+	bodyControllerCacheMux.RUnlock()
+	vins := make([]string, 0, len(seen))
+	for vin := range seen {
+		vins = append(vins, vin)
+	}
+	return vins
+}
+
 func commonDefer(w http.ResponseWriter, response *models.Response) {
 	var ret models.Ret
 	ret.Response = *response
@@ -49,9 +103,10 @@ func commonDefer(w http.ResponseWriter, response *models.Response) {
 	logging.Debug("Response", "Command", response.Command, "Status", status, "Result", response.Result, "Reason", response.Reason)
 }
 
-// enqueueCommand puts a command on the BLE queue, unless ctx ends first (replaced in tests).
-var enqueueCommand = func(ctx context.Context, command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error {
-	return control.BleControlInstance.PushCommand(ctx, command, vin, body, response, autoWakeup)
+// enqueueCommand puts a command on the BLE queue of bc. It never blocks: a full queue or a
+// replaced loop is answered at once (replaced in tests).
+var enqueueCommand = func(bc *control.BleControl, command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error {
+	return bc.PushCommand(command, vin, body, response, autoWakeup)
 }
 
 // maxDrainedBody bounds the rest of a request body read before waiting for the BLE queue.
@@ -79,13 +134,15 @@ func waitForCommand(ctx context.Context, apiResponse *models.ApiResponse) error 
 	}
 }
 
-func checkBleControl(response *models.Response) bool {
-	if control.BleControlInstance == nil {
+// bleControl returns the active BleControl, read once so a key change during the request
+// cannot swap it out halfway. If there is none, it sets the response reason and returns nil.
+func bleControl(response *models.Response) *control.BleControl {
+	bc := control.Instance()
+	if bc == nil {
 		response.Reason = "BleControl is not initialized. Maybe private.pem is missing."
 		response.Result = false
-		return false
 	}
-	return true
+	return bc
 }
 
 func Command(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +161,8 @@ func Command(w http.ResponseWriter, r *http.Request) {
 
 	defer commonDefer(w, &response)
 
-	if !checkBleControl(&response) {
+	bc := bleControl(&response)
+	if bc == nil {
 		return
 	}
 
@@ -133,7 +191,7 @@ func Command(w http.ResponseWriter, r *http.Request) {
 
 	// Refuse an invalid body before queuing it, also with wait=false. The JSON decoding error
 	// is logged above; its Go text is not returned to the client.
-	if err := commands.ValidateCommandBody(command, body); err != nil {
+	if err := commands.ValidateBody(command, body); err != nil {
 		if unreadable {
 			err = fmt.Errorf("%w: not a valid JSON object", commands.ErrInvalidBody)
 		}
@@ -151,7 +209,7 @@ func Command(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		drainBody(r)
 		apiResponse := models.NewApiResponse(ctx)
-		err := enqueueCommand(ctx, command, vin, body, apiResponse, autoWakeup)
+		err := enqueueCommand(bc, command, vin, body, apiResponse, autoWakeup)
 		if err == nil {
 			err = waitForCommand(ctx, apiResponse)
 		}
@@ -174,8 +232,9 @@ func Command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// wait=false: detached from the request, as in 2.3.0 (blocks while the queue is full).
-	if err := enqueueCommand(context.Background(), command, vin, body, nil, autoWakeup); err != nil {
+	// wait=false: detached from the request. Never blocks: a command that was not even queued
+	// (queue full, loop replaced) must not look accepted.
+	if err := enqueueCommand(bc, command, vin, body, nil, autoWakeup); err != nil {
 		response.Result = false
 		response.Reason = err.Error()
 		return
@@ -219,12 +278,19 @@ func VehicleData(w http.ResponseWriter, r *http.Request) {
 
 	defer commonDefer(w, &response)
 
-	if !checkBleControl(&response) {
+	bc := bleControl(&response)
+	if bc == nil {
 		return
 	}
 
 	cacheTime := time.Duration(config.AppConfig.VehicleDataCacheTime) * time.Second
+	fetchVehicleData(r.Context(), bc, vin, endpoints, cacheTime, r.URL.Query().Get("wakeup") == "true", &response)
+}
 
+// fetchVehicleData fills response with the endpoints: from the cache where an entry is younger
+// than cacheTime, the rest over BLE, which is then cached. If the BLE request fails, it falls
+// back to what is cached. wakeup wakes the car if it is asleep.
+func fetchVehicleData(ctx context.Context, bc *control.BleControl, vin string, endpoints []string, cacheTime time.Duration, wakeup bool, response *models.Response) {
 	// Check cache for each endpoint
 	vehicleDataCacheMux.RLock()
 	cachedData := make(map[string]json.RawMessage) // endpoint -> cached data
@@ -273,10 +339,8 @@ func VehicleData(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Some endpoints missing/expired - fetch from BLE
-	ctx := r.Context()
 	apiResponse := models.NewApiResponse(ctx)
-	autoWakeup := r.URL.Query().Get("wakeup") == "true"
-	err := enqueueCommand(ctx, command, vin, map[string]interface{}{"endpoints": endpoints}, apiResponse, autoWakeup)
+	err := enqueueCommand(bc, "vehicle_data", vin, map[string]interface{}{"endpoints": endpoints}, apiResponse, wakeup)
 	if err == nil {
 		err = waitForCommand(ctx, apiResponse)
 	}
@@ -369,7 +433,8 @@ func BodyControllerState(w http.ResponseWriter, r *http.Request) {
 
 	defer commonDefer(w, &response)
 
-	if !checkBleControl(&response) {
+	bc := bleControl(&response)
+	if bc == nil {
 		return
 	}
 
@@ -377,7 +442,7 @@ func BodyControllerState(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	drainBody(r)
 	apiResponse := models.NewApiResponse(ctx)
-	err := enqueueCommand(ctx, commands.BodyControllerStateCommand, vin, nil, apiResponse, false)
+	err := enqueueCommand(bc, commands.BodyControllerStateCommand, vin, nil, apiResponse, false)
 	if err == nil {
 		err = waitForCommand(ctx, apiResponse)
 	}
@@ -394,6 +459,9 @@ func BodyControllerState(w http.ResponseWriter, r *http.Request) {
 		response.Reason = apiResponse.Error
 		return
 	}
+	bodyControllerCacheMux.Lock()
+	bodyControllerCache[vin] = &vehicleDataCacheEntry{data: apiResponse.Response, timestamp: time.Now()}
+	bodyControllerCacheMux.Unlock()
 	SetCacheControl(w, config.AppConfig.CacheMaxAge)
 	response.Result = true
 	response.Reason = "The request was successfully processed."

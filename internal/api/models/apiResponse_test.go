@@ -2,6 +2,7 @@ package models
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -31,12 +32,36 @@ func TestApiResponseFinish(t *testing.T) {
 		}
 	})
 
-	t.Run("zero value: Finish is harmless and Done never ready", func(t *testing.T) {
+	// fork: UC1024 (lazy done channel): a literal response can be finished and waited for, as the
+	// handlers of wimaha 2.5.0 and their tests build it.
+	t.Run("zero value: Finish is safe twice and closes Done", func(t *testing.T) {
 		var r ApiResponse
 		r.Finish()
+		r.Finish() // must not panic
+		select {
+		case <-r.Done():
+		case <-time.After(time.Second):
+			t.Fatal("Done not closed after Finish of a zero value")
+		}
+	})
+
+	t.Run("releases the Wait group exactly once", func(t *testing.T) {
+		wg := &sync.WaitGroup{}
+		wg.Add(1)
+		r := &ApiResponse{Wait: wg}
 		r.Finish()
-		if r.Done() != nil {
-			t.Fatal("Done of a zero value must be nil")
+		r.Finish() // a second Done would panic with a negative counter
+		released := make(chan struct{})
+		go func() { wg.Wait(); close(released) }()
+		select {
+		case <-released:
+		case <-time.After(time.Second):
+			t.Fatal("Wait group not released by Finish")
+		}
+		select {
+		case <-r.Done():
+		default:
+			t.Fatal("Done not closed after Finish")
 		}
 	})
 }

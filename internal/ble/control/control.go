@@ -2,10 +2,12 @@ package control
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/teslamotors/vehicle-command/pkg/connector/ble"
@@ -18,36 +20,121 @@ import (
 	"github.com/wimaha/TeslaBleHttpProxy/internal/tesla/commands"
 )
 
-var BleControlInstance *BleControl = nil
+// instance is the active BleControl. Handlers read it once per request with Instance(); the
+// dashboard swaps it when the active key changes.
+var (
+	instance atomic.Pointer[BleControl]
+	setupMu  sync.Mutex
+)
 
+// bleMu is held for as long as a BLE connection is open, and while the adapter is released.
+// The command loop, a loop being replaced after a key change, and SendKeysToVehicle each hold
+// it, so there is never more than one connection and the adapter is never closed under one.
+var bleMu sync.Mutex
+
+// Instance returns the active BleControl, or nil if no key is loaded.
+func Instance() *BleControl {
+	return instance.Load()
+}
+
+// Replace makes bc the active BleControl and returns the previous one. It neither starts nor
+// stops a loop; SetupBleControl and CloseBleControl do that.
+func Replace(bc *BleControl) *BleControl {
+	return instance.Swap(bc)
+}
+
+// SetupBleControl loads the active key, starts a new command loop and stops the previous one.
 func SetupBleControl() {
-	var err error
-	if BleControlInstance, err = NewBleControl(); err != nil {
+	setupMu.Lock()
+	defer setupMu.Unlock()
+
+	bc, err := NewBleControl()
+	if err != nil {
 		logging.Warn("BleControl could not be initialized!")
+		bc = nil
 	} else {
-		go BleControlInstance.Loop()
+		go bc.Loop()
 		logging.Info("BleControl initialized")
+	}
+	if previous := Replace(bc); previous != nil {
+		previous.Stop()
 	}
 }
 
+// CloseBleControl stops the active command loop.
 func CloseBleControl() {
-	BleControlInstance = nil
+	setupMu.Lock()
+	defer setupMu.Unlock()
+
+	if previous := Replace(nil); previous != nil {
+		previous.Stop()
+	}
+}
+
+// errStopped answers commands that reach a BleControl after it was replaced.
+var errStopped = errors.New("BLE control was restarted (active key changed), please retry")
+
+// errQueueFull answers commands while the queue is full, which means the car has been
+// unreachable for a while and requests piled up.
+var errQueueFull = errors.New("command queue is full, the vehicle is not reachable at the moment")
+
+// Car is a connected vehicle: everything Send needs plus session handling.
+// *vehicle.Vehicle implements it; tests use internal/ble/fakecar.
+type Car interface {
+	commands.Vehicle
+	StartSession(ctx context.Context, domains []universalmessage.Domain) error
+	Disconnect()
+}
+
+// Dialer opens a connection to the vehicle with the given VIN. retry reports whether a failed
+// attempt is worth repeating. The default dials over BLE.
+type Dialer func(ctx context.Context, vin string) (car Car, retry bool, err error)
+
+// Timing holds the waits of the command loop. Tests shorten them.
+type Timing struct {
+	LoopDelay         time.Duration // pause before each new connection
+	RetryDelay        time.Duration // first wait before a retry, doubled each time
+	ConnectionTimeout time.Duration // how long a connection is kept open for further commands
+}
+
+var DefaultTiming = Timing{
+	LoopDelay:         1 * time.Second,
+	RetryDelay:        3 * time.Second,
+	ConnectionTimeout: 29 * time.Second,
 }
 
 type BleControl struct {
 	privateKey protocol.ECDHPrivateKey
+	dial       Dialer
+	Timing     Timing
+
+	// ReleaseAdapterWhenIdle hands the BLE adapter back to the system (BlueZ) whenever no
+	// connection is open, so other Bluetooth services on the host can use it.
+	ReleaseAdapterWhenIdle bool
+	releaseAdapter         func() error
 
 	commandStack  chan commands.Command
 	providerStack chan commands.Command
+
+	// stopMu orders pushes against Stop: after Stop no command can enter the queue, so the
+	// loop can answer everything still queued and exit.
+	stopMu  sync.RWMutex
+	stopped bool
+	done    chan struct{}
+
+	closeRequest chan struct{} // see RequestClose
+
+	// What the loop knows about each vehicle, for the dashboard
+	status statusTracker
 
 	// Cache to track when each vehicle was last confirmed awake
 	lastAwakeTime map[string]time.Time
 	awakeTimeMu   sync.RWMutex
 
-	// operatedBeacon is the scan result that opened the connection operated by the queue: it
+	// operatedBeacon is the scan result that opened the connection operated by the loop: it
 	// answers connection_status for that connection without a new scan. Read and written only by
-	// the Loop goroutine (TryConnectToVehicle sets it, operateConnection clears it); the temporary
-	// instance of key.go (SendKeysToVehicle) sets it through TryConnectToVehicle but never reads it.
+	// the loop goroutine (bleDial sets it, operateConnection clears it); the temporary instance
+	// of key.go (SendKeysToVehicle) sets it through bleDial but never reads it.
 	operatedBeacon *ble.ScanResult
 }
 
@@ -65,19 +152,54 @@ func NewBleControl() (*BleControl, error) {
 	}
 	logging.Debug("PrivateKeyFile loaded", "PrivateKeyFile", privateKeyFile, "Role", GetActiveKeyRole())
 
-	return &BleControl{
-		privateKey:    privateKey,
-		commandStack:  make(chan commands.Command, 50),
-		providerStack: make(chan commands.Command),
-		lastAwakeTime: make(map[string]time.Time),
-	}, nil
+	bc := New(privateKey, nil)
+	if config.AppConfig != nil {
+		if config.AppConfig.ConnectionTimeout > 0 {
+			bc.Timing.ConnectionTimeout = time.Duration(config.AppConfig.ConnectionTimeout) * time.Second
+		}
+		bc.ReleaseAdapterWhenIdle = config.AppConfig.ReleaseAdapterWhenIdle
+	}
+	return bc, nil
+}
+
+// New returns a BleControl that connects through dial, or over BLE if dial is nil.
+// Without a private key only unauthenticated requests (add-key-request) are possible.
+func New(privateKey protocol.ECDHPrivateKey, dial Dialer) *BleControl {
+	bc := &BleControl{
+		privateKey:     privateKey,
+		dial:           dial,
+		Timing:         DefaultTiming,
+		releaseAdapter: func() error { return closeAdapter() },
+		commandStack:   make(chan commands.Command, 50),
+		providerStack:  make(chan commands.Command),
+		done:           make(chan struct{}),
+		closeRequest:   make(chan struct{}, 1),
+		lastAwakeTime:  make(map[string]time.Time),
+	}
+	if bc.dial == nil {
+		bc.dial = bc.bleDial
+	}
+	return bc
 }
 
 func (bc *BleControl) Loop() {
 	var retryCommand *commands.Command
+	defer func() {
+		if retryCommand != nil {
+			failCommand(retryCommand, errStopped)
+		}
+		bc.failQueued()
+		logging.Debug("Command loop stopped")
+	}()
 	for {
-		time.Sleep(1 * time.Second)
+		time.Sleep(bc.Timing.LoopDelay)
+		if bc.isStopped() {
+			return
+		}
 		retryCommand = bc.serveNextCommand(retryCommand)
+		if bc.isStopped() {
+			return
+		}
 	}
 }
 
@@ -90,57 +212,116 @@ func (bc *BleControl) serveNextCommand(retryCommand *commands.Command) *commands
 			return nil
 		}
 		logging.Info("Retrying command", "Command", retryCommand.Command, "Body", retryCommand.Body)
-		return bc.serveCommand(retryCommand)
+		return bc.connectToVehicleAndOperateConnection(retryCommand)
+	}
+	if bc.ReleaseAdapterWhenIdle {
+		bleMu.Lock()
+		if err := bc.releaseAdapter(); err != nil {
+			logging.Warn("Failed to release BLE adapter", "error", err)
+		}
+		bleMu.Unlock()
 	}
 	logging.Debug("Waiting for next command ...")
 	// Wait for the next command
 	select {
+	case <-bc.done:
+		return nil
 	case command, ok := <-bc.providerStack:
 		if ok {
-			return bc.serveCommand(&command)
+			return bc.connectToVehicleAndOperateConnection(&command)
 		}
 	case command, ok := <-bc.commandStack:
 		if ok {
-			return bc.serveCommand(&command)
+			return bc.connectToVehicleAndOperateConnection(&command)
 		}
 	}
 	return nil
 }
 
-// serveCommand runs one command on a connection inside an adapter use window. With
-// releaseAdapterWhenIdle the adapter is given back once the connection is closed, only when no
-// command waits to be retried or queued.
-func (bc *BleControl) serveCommand(command *commands.Command) *commands.Command {
-	beginAdapterUse()
-	next := bc.connectToVehicleAndOperateConnection(command)
-	endAdapterUse(shouldReleaseAdapter(next, len(bc.commandStack)))
-	return next
-}
-
-// shouldReleaseAdapter tells whether the adapter may be given back after a command: nothing waits
-// to be retried (next) nor is queued.
-func shouldReleaseAdapter(next *commands.Command, queued int) bool {
-	return next == nil && queued == 0
-}
-
-// PushCommand queues a command. It gives up when ctx ends before the queue accepts the command
-// (queue full): nothing is queued and ctx.Err() is returned.
-func (bc *BleControl) PushCommand(ctx context.Context, command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
+// Stop ends the command loop. An open connection is closed, and commands that are queued or
+// pushed later are answered with an error instead of waiting forever.
+func (bc *BleControl) Stop() {
+	bc.stopMu.Lock()
+	defer bc.stopMu.Unlock()
+	if !bc.stopped {
+		bc.stopped = true
+		close(bc.done)
 	}
+}
+
+func (bc *BleControl) isStopped() bool {
 	select {
-	case bc.commandStack <- commands.Command{
+	case <-bc.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// failQueued answers every queued command with errStopped. Called by the loop after Stop, when
+// no further command can be pushed.
+func (bc *BleControl) failQueued() {
+	for {
+		select {
+		case command := <-bc.commandStack:
+			failCommand(&command, errStopped)
+		default:
+			return
+		}
+	}
+}
+
+// failCommand reports err to whoever waits for the command.
+func failCommand(command *commands.Command, err error) {
+	if command.Response == nil {
+		// Sent without wait=true: nobody is waiting, so at least say that it was not executed.
+		logging.Warn("Command not executed", "Command", command.Command, "Vin", command.Vin, "Error", err)
+		return
+	}
+	command.Response.Error = err.Error()
+	command.Response.Result = false
+	command.Response.Finish()
+}
+
+// PushCommand queues a command; see Push for the returned error. The domain of the command is
+// derived from its name (commands.CommandDomain).
+func (bc *BleControl) PushCommand(command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error {
+	return bc.Push(commands.Command{
 		Command:    command,
 		Domain:     commands.CommandDomain(command),
 		Vin:        vin,
 		Body:       body,
 		Response:   response,
 		AutoWakeup: autoWakeup,
-	}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+	})
+}
+
+// Push queues a command. After Stop, or if the queue is full, the command is rejected: the
+// error is returned and also reported to command.Response, if any. Push never blocks, so Stop
+// cannot be held up by a waiting push.
+func (bc *BleControl) Push(command commands.Command) error {
+	bc.stopMu.RLock()
+	defer bc.stopMu.RUnlock()
+	err := errStopped
+	if !bc.stopped {
+		select {
+		case bc.commandStack <- command:
+			return nil
+		default:
+			err = errQueueFull
+		}
+	}
+	failCommand(&command, err)
+	return err
+}
+
+// RequestClose asks the loop to close its connection once the current command is done, instead
+// of keeping it open for the connection timeout. Used before opening a connection outside the
+// loop (SendKeysToVehicle).
+func (bc *BleControl) RequestClose() {
+	select {
+	case bc.closeRequest <- struct{}{}:
+	default: // already requested
 	}
 }
 
@@ -164,9 +345,12 @@ func (bc *BleControl) markVehicleAwake(vin string) {
 	bc.awakeTimeMu.Lock()
 	bc.lastAwakeTime[vin] = time.Now()
 	bc.awakeTimeMu.Unlock()
+	bc.status.sleepStatus(vin, SleepStatusAwake)
 }
 
 func (bc *BleControl) connectToVehicleAndOperateConnection(firstCommand *commands.Command) *commands.Command {
+	bleMu.Lock()
+	defer bleMu.Unlock()
 	// Taken from the queue after its client stopped waiting: never connect.
 	if skipAbandonedCommand(firstCommand, stageQueue) {
 		return nil
@@ -179,17 +363,17 @@ func (bc *BleControl) connectToVehicleAndOperateConnection(firstCommand *command
 	logging.Info("Connecting to Vehicle ...")
 	//defer log.Debug("connecting to Vehicle done")
 
-	var sleep = 3 * time.Second
+	var sleep = bc.Timing.RetryDelay
 	var retryCount = connectionAttempts(firstCommand)
 	var lastErr error
 
 	commandError := func(err error) *commands.Command {
-		logging.Error("Cannot connect to vehicle", "Error", err)
-		if firstCommand.Response != nil {
-			firstCommand.Response.Error = err.Error()
-			firstCommand.Response.Result = false
-			firstCommand.Response.Finish()
+		if bc.isStopped() {
+			err = errStopped
 		}
+		logging.Error("Cannot connect to vehicle", "Error", err)
+		bc.status.failed(firstCommand.Vin, firstCommand.Command, err)
+		failCommand(firstCommand, err)
 		return nil
 	}
 
@@ -203,10 +387,22 @@ func (bc *BleControl) connectToVehicleAndOperateConnection(firstCommand *command
 		parentCtx = context.Background()
 	}
 
+	// Stop also ends a connection attempt (scan, retries), so after a key change the old loop
+	// frees Bluetooth at once even while the car is out of range.
+	parentCtx, cancelParent := context.WithCancel(parentCtx)
+	defer cancelParent()
+	go func() {
+		select {
+		case <-bc.done:
+			cancelParent()
+		case <-parentCtx.Done():
+		}
+	}()
+
 	for i := 0; i < retryCount; i++ {
 		if i > 0 {
 			logging.Warn("Retry error", "error", lastErr)
-			logging.Debug(fmt.Sprintf("Retrying in %d seconds", sleep/time.Second))
+			logging.Debug(fmt.Sprintf("Retrying in %s", sleep))
 			select {
 			case <-time.After(sleep):
 			case <-parentCtx.Done():
@@ -219,14 +415,13 @@ func (bc *BleControl) connectToVehicleAndOperateConnection(firstCommand *command
 		}
 		logging.Debugf("Connecting to vehicle (Attempt %d) ...", i+1)
 		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-		conn, car, retry, err := tryConnectToVehicle(bc, ctx, firstCommand)
+		car, retry, err := tryConnectToVehicle(bc, ctx, firstCommand)
 		if err == nil {
 			//Successful - cancel the connection attempt context since we're done with it
 			cancel()
-			defer conn.Close()
-			//defer log.Debug("close connection (A)")
+			bc.status.connected(firstCommand.Vin, true)
+			defer bc.status.connected(firstCommand.Vin, false) // runs after Disconnect
 			defer car.Disconnect()
-			//defer log.Debug("disconnect vehicle (A)")
 			cmd := bc.operateConnection(car, firstCommand)
 			return cmd
 		} else if !retry || parentCtx.Err() != nil {
@@ -249,8 +444,8 @@ func (bc *BleControl) connectToVehicleAndOperateConnection(firstCommand *command
 	return commandError(lastErr)
 }
 
-func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *commands.Command) (*ble.Connection, *vehicle.Vehicle, bool, error) {
-	//log.Debug("Trying to connect to vehicle ...")
+// bleDial scans for the vehicle's beacon and connects to it over BLE.
+func (bc *BleControl) bleDial(ctx context.Context, vin string) (Car, bool, error) {
 	var conn *ble.Connection
 	var car *vehicle.Vehicle
 	var shouldDefer = true
@@ -258,11 +453,9 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 	defer func() {
 		if shouldDefer {
 			if car != nil {
-				//log.Debug("disconnect vehicle (B)")
 				car.Disconnect()
 			}
 			if conn != nil {
-				//log.Debug("close connection (B)")
 				conn.Close()
 			}
 		}
@@ -272,7 +465,7 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 	// whole window.
 	if err := acquireAdapter(); err != nil {
 		retry, failure := adapterFailure(err)
-		return nil, nil, retry, failure
+		return nil, retry, failure
 	}
 
 	var err error
@@ -303,47 +496,89 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 	}
 	defer cancelScan()
 
-	scanResult, err := ble.ScanVehicleBeacon(scanCtx, firstCommand.Vin)
+	scanResult, err := ble.ScanVehicleBeacon(scanCtx, vin)
 	if err != nil {
 		if scanCtx.Err() != nil {
 			// Scan timed out - allow retry as vehicle might be temporarily out of range or experiencing transient BLE issues
-			return nil, nil, true, fmt.Errorf("Vehicle is not in range: %s", err)
+			return nil, true, fmt.Errorf("Vehicle is not in range: %s", err)
 		} else {
 			retry, failure := adapterFailure(err)
-			return nil, nil, retry, failure
+			return nil, retry, failure
 		}
 	}
 
 	logging.Debug("Beacon found", "LocalName", scanResult.LocalName, "Address", scanResult.Address, "RSSI", scanResult.RSSI)
 	//log.Debug("Connecting to vehicle ...")
-	conn, err = ble.NewConnectionFromScanResult(ctx, firstCommand.Vin, scanResult)
+	conn, err = ble.NewConnectionFromScanResult(ctx, vin, scanResult)
 	if err != nil {
-		return nil, nil, true, fmt.Errorf("failed to connect to vehicle (A): %s", err)
+		return nil, true, fmt.Errorf("failed to connect to vehicle (A): %s", err)
 	}
 
-	/*conn, err = ble.NewConnection(ctx, firstCommand.Vin)
+	/*conn, err = ble.NewConnection(ctx, vin)
 	if err != nil {
 		if strings.Contains(err.Error(), "operation not permitted") {
 			// The underlying BLE package calls HCIDEVDOWN on the BLE device, presumably as a
 			// heavy-handed way of dealing with devices that are in a bad state.
-			return nil, nil, false, fmt.Errorf("failed to connect to vehicle (A): %s\nTry again after granting this application CAP_NET_ADMIN:\nsudo setcap 'cap_net_admin=eip' \"$(which %s)\"", err, os.Args[0])
+			return nil, false, fmt.Errorf("failed to connect to vehicle (A): %s\nTry again after granting this application CAP_NET_ADMIN:\nsudo setcap 'cap_net_admin=eip' \"$(which %s)\"", err, os.Args[0])
 		} else {
-			return nil, nil, true, fmt.Errorf("failed to connect to vehicle (A): %s", err)
+			return nil, true, fmt.Errorf("failed to connect to vehicle (A): %s", err)
 		}
 	}*/
-	//defer conn.Close()
 
 	logging.Debug("Creating vehicle object ...")
 	car, err = vehicle.NewVehicle(conn, bc.privateKey, nil)
 	if err != nil {
-		return nil, nil, true, fmt.Errorf("failed to connect to vehicle (B): %s", err)
+		return nil, true, fmt.Errorf("failed to connect to vehicle (B): %s", err)
 	}
 
 	logging.Debug("Connecting ...")
 	if err := car.Connect(ctx); err != nil {
-		return nil, nil, true, fmt.Errorf("failed to connect to vehicle (C): %s", err)
+		return nil, true, fmt.Errorf("failed to connect to vehicle (C): %s", err)
 	}
-	//defer car.Disconnect()
+
+	// everything fine; connection_status is answered from this scan while the connection is open
+	// (see operateConnection)
+	bc.operatedBeacon = scanResult
+	shouldDefer = false
+	return &bleCar{Vehicle: car, conn: conn}, false, nil
+}
+
+// adapterFailure classifies a failure to open the adapter or to scan: whether to retry, and the
+// error to report.
+func adapterFailure(err error) (bool, error) {
+	if strings.Contains(err.Error(), "operation not permitted") {
+		// The underlying BLE package calls HCIDEVDOWN on the BLE device, presumably as a
+		// heavy-handed way of dealing with devices that are in a bad state.
+		return false, fmt.Errorf("failed to connect to vehicle (A): %s\nTry again after granting this application CAP_NET_ADMIN:\nsudo setcap 'cap_net_admin=eip' \"$(which %s)\"", err, os.Args[0])
+	}
+	return true, fmt.Errorf("failed to connect to vehicle (A): %s", err)
+}
+
+// bleCar closes the BLE connection together with the vehicle session.
+type bleCar struct {
+	*vehicle.Vehicle
+	conn *ble.Connection
+}
+
+func (c *bleCar) Disconnect() {
+	c.Vehicle.Disconnect()
+	c.conn.Close()
+}
+
+// TryConnectToVehicle connects, starts the sessions the command needs and wakes the car if
+// required. On success the caller must Disconnect the returned car.
+func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *commands.Command) (Car, bool, error) {
+	var shouldDefer = true
+
+	car, retry, err := bc.dial(ctx, firstCommand.Vin)
+	if err != nil {
+		return nil, retry, err
+	}
+	defer func() {
+		if shouldDefer {
+			car.Disconnect()
+		}
+	}()
 
 	//Start Session only if privateKey is available
 	if bc.privateKey != nil {
@@ -352,7 +587,7 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 		if err := car.StartSession(ctx, []universalmessage.Domain{
 			protocol.DomainVCSEC,
 		}); err != nil {
-			return nil, nil, true, fmt.Errorf("failed to perform handshake with vehicle (A): %s", err)
+			return nil, true, fmt.Errorf("failed to perform handshake with vehicle (A): %s", err)
 		}
 
 		// wake_up command can execute with just VCSEC, but we still need Infotainment for other commands
@@ -381,28 +616,29 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 							if firstCommand.AutoWakeup {
 								logging.Debug("Attempting wakeup since status check failed and AutoWakeup is enabled")
 								if err := car.Wakeup(ctx); err != nil {
-									return nil, nil, true, fmt.Errorf("failed to wake up car: %s", err)
+									return nil, true, fmt.Errorf("failed to wake up car: %s", err)
 								}
 								logging.Debug("Car wakeup command sent")
 								// Mark as awake after successful wakeup
 								bc.markVehicleAwake(firstCommand.Vin)
 							} else {
-								return nil, nil, false, fmt.Errorf("vehicle sleep status unknown and wakeup not requested")
+								return nil, false, fmt.Errorf("vehicle sleep status unknown and wakeup not requested")
 							}
 						} else {
 							sleepStatus := vs.GetVehicleSleepStatus().String()
 							if strings.Contains(sleepStatus, "ASLEEP") {
+								bc.status.sleepStatus(firstCommand.Vin, SleepStatusAsleep)
 								logging.Debug("Vehicle is asleep")
 								if firstCommand.AutoWakeup {
 									logging.Debug("Waking up vehicle as requested ...")
 									if err := car.Wakeup(ctx); err != nil {
-										return nil, nil, true, fmt.Errorf("failed to wake up car: %s", err)
+										return nil, true, fmt.Errorf("failed to wake up car: %s", err)
 									}
 									logging.Debug("Car successfully wakeup")
 									// Mark as awake after successful wakeup
 									bc.markVehicleAwake(firstCommand.Vin)
 								} else {
-									return nil, nil, false, fmt.Errorf("vehicle is sleeping")
+									return nil, false, fmt.Errorf("vehicle is sleeping")
 								}
 							} else if strings.Contains(sleepStatus, "AWAKE") {
 								logging.Debug("Vehicle is already awake")
@@ -420,7 +656,7 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 										bc.markVehicleAwake(firstCommand.Vin)
 									}
 								} else {
-									return nil, nil, false, fmt.Errorf("vehicle sleep status unknown and wakeup not requested")
+									return nil, false, fmt.Errorf("vehicle sleep status unknown and wakeup not requested")
 								}
 							}
 						}
@@ -431,7 +667,7 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 					// For commands, always send wakeup (no need to check sleep status first)
 					logging.Debug("Command detected, sending wakeup ...")
 					if err := car.Wakeup(ctx); err != nil {
-						return nil, nil, true, fmt.Errorf("failed to wake up car: %s", err)
+						return nil, true, fmt.Errorf("failed to wake up car: %s", err)
 					}
 					logging.Debug("Car successfully wakeup")
 					// Mark as awake after successful wakeup
@@ -444,7 +680,7 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 					protocol.DomainVCSEC,
 					protocol.DomainInfotainment,
 				}); err != nil {
-					return nil, nil, true, fmt.Errorf("failed to perform handshake with vehicle (B): %s", err)
+					return nil, true, fmt.Errorf("failed to perform handshake with vehicle (B): %s", err)
 				}
 				logging.Info("Connection to vehicle established")
 			}
@@ -453,31 +689,18 @@ func (bc *BleControl) TryConnectToVehicle(ctx context.Context, firstCommand *com
 		logging.Info("Key-Request connection established ...")
 	}
 
-	// everything fine; connection_status is answered from this scan while the connection is open
-	// (see operateConnection)
-	bc.operatedBeacon = scanResult
+	// everything fine
 	shouldDefer = false
-	return conn, car, false, nil
+	return car, false, nil
 }
 
-// adapterFailure classifies a failure to open the adapter or to scan: whether to retry, and the
-// error to report.
-func adapterFailure(err error) (bool, error) {
-	if strings.Contains(err.Error(), "operation not permitted") {
-		// The underlying BLE package calls HCIDEVDOWN on the BLE device, presumably as a
-		// heavy-handed way of dealing with devices that are in a bad state.
-		return false, fmt.Errorf("failed to connect to vehicle (A): %s\nTry again after granting this application CAP_NET_ADMIN:\nsudo setcap 'cap_net_admin=eip' \"$(which %s)\"", err, os.Args[0])
-	}
-	return true, fmt.Errorf("failed to connect to vehicle (A): %s", err)
-}
-
-func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *commands.Command) *commands.Command {
+func (bc *BleControl) operateConnection(car Car, firstCommand *commands.Command) *commands.Command {
 	logging.Debug("Operating connection ...")
 	//defer log.Debug("operating connection done")
 	defer func() { bc.operatedBeacon = nil }()
-	// The connection stays open connectionTimeout seconds (29 by default) from its opening; a
-	// shorter hold does not shorten the budget of the first command.
-	connectionCtx, firstCommandCtx, cancel := newConnectionContexts(connectionHold(), defaultConnectionHold())
+	// The connection stays open Timing.ConnectionTimeout (connectionTimeout, 29 s by default) from
+	// its opening; a shorter hold does not shorten the budget of the first command.
+	connectionCtx, firstCommandCtx, cancel := newConnectionContexts(bc.Timing.ConnectionTimeout, DefaultTiming.ConnectionTimeout)
 	defer cancel()
 
 	cmd, err, _ := bc.ExecuteCommand(car, firstCommand, firstCommandCtx)
@@ -492,6 +715,9 @@ func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *comm
 		return nil
 	}
 
+	// TryConnectToVehicle starts Infotainment only for commands that need it.
+	infotainment := needsInfotainment(firstCommand)
+
 	// If wake_up command executed successfully, upgrade session to include Infotainment
 	// for subsequent commands that might need it
 	if firstCommand.Command == "wake_up" {
@@ -505,6 +731,7 @@ func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *comm
 			logging.Debug("Failed to upgrade session to Infotainment, subsequent commands may fail", "Error", err)
 		} else {
 			logging.Debug("Session upgraded to include Infotainment")
+			infotainment = true
 		}
 	}
 
@@ -528,6 +755,12 @@ func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *comm
 			serveConnectionStatus(command, bc.operatedBeacon)
 			return false, nil
 		}
+		// A VCSEC-only connection (body-controller-state) cannot serve this command. Reconnect,
+		// which runs the wake-up and session logic for it.
+		if needsInfotainment(command) && !infotainment {
+			logging.Debug("Command needs Infotainment, reconnecting ...", "Command", command.Command)
+			return true, command
+		}
 
 		cmd, err, ctx := bc.ExecuteCommand(car, command, connectionCtx)
 
@@ -535,10 +768,17 @@ func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *comm
 		if connectionCtx.Err() != nil {
 			return true, cmd
 		}
+		// A request the caller got wrong says nothing about the connection: keep it open for the
+		// commands queued behind it.
+		var badInput *commands.InvalidInputError
+		if errors.As(err, &badInput) {
+			return false, nil
+		}
 		// If the context is not done, return to retry the command
 		if err != nil && ctx.Err() == nil {
 			return true, cmd
 		}
+
 		// A command handed back while the connection stays open (closed pipe) is not retried
 		// here: release its waiting handler with the failure already recorded.
 		if cmd != nil && cmd.Response != nil {
@@ -558,6 +798,12 @@ func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *comm
 		select {
 		case <-connectionCtx.Done():
 			logging.Debug("Connection timeout ...")
+			return nil
+		case <-bc.done:
+			logging.Debug("Command loop stopped, closing connection ...")
+			return nil
+		case <-bc.closeRequest:
+			logging.Debug("Connection needed elsewhere, closing connection ...")
 			return nil
 		case command, ok := <-bc.providerStack:
 			if !ok {
@@ -581,7 +827,13 @@ func (bc *BleControl) operateConnection(car *vehicle.Vehicle, firstCommand *comm
 	}
 }
 
-func (bc *BleControl) ExecuteCommand(car *vehicle.Vehicle, command *commands.Command, connectionCtx context.Context) (retryCommand *commands.Command, retErr error, ctx context.Context) {
+// needsInfotainment reports whether a command needs an Infotainment session. wake_up and
+// VCSEC commands (body-controller-state) work with VCSEC alone.
+func needsInfotainment(command *commands.Command) bool {
+	return command.Domain != commands.Domain.VCSEC && command.Command != "wake_up"
+}
+
+func (bc *BleControl) ExecuteCommand(car commands.Vehicle, command *commands.Command, connectionCtx context.Context) (retryCommand *commands.Command, retErr error, ctx context.Context) {
 	if command.Response != nil && command.Response.Ctx != nil {
 		ctx = command.Response.Ctx
 	} else {
@@ -593,11 +845,17 @@ func (bc *BleControl) ExecuteCommand(car *vehicle.Vehicle, command *commands.Com
 		defer cancel()
 	}
 
-	var sleep = 3 * time.Second
+	var sleep = bc.Timing.RetryDelay
 	var retryCount = 3
 	var lastErr error
 
 	defer func() {
+		// Record the final outcome; a command handed back for a retry is not final yet.
+		if retErr == nil {
+			bc.status.succeeded(command.Vin, command.Command)
+		} else if retryCommand == nil {
+			bc.status.failed(command.Vin, command.Command, retErr)
+		}
 		if command.Response != nil {
 			if retErr != nil {
 				command.Response.Error = retErr.Error()
@@ -643,7 +901,7 @@ func (bc *BleControl) ExecuteCommand(car *vehicle.Vehicle, command *commands.Com
 				return nil, err, ctx
 			}
 			logging.Warn("Retry error", "error", lastErr)
-			logging.Info(fmt.Sprintf("Retrying in %d seconds", sleep/time.Second))
+			logging.Info(fmt.Sprintf("Retrying in %s", sleep))
 
 			select {
 			case <-time.After(sleep):
@@ -677,8 +935,14 @@ func (bc *BleControl) ExecuteCommand(car *vehicle.Vehicle, command *commands.Com
 		}
 
 		if !retry {
-			// Not retryable (e.g. invalid body): report the failure, never a success.
-			logging.Error("Command failed", "Command", command.Command, "Error", err)
+			var badInput *commands.InvalidInputError
+			if errors.As(err, &badInput) {
+				return nil, err, ctx
+			}
+			// Any other error that is not worth retrying (a toggle that must not be repeated, an
+			// unknown command, a missing key file) is reported, never turned into success. The
+			// returned command is nil, so it is not re-run.
+			logging.Error("Failed, not retried", "Command", command.Command, "Body", command.Body, "Error", err)
 			return nil, err, ctx
 		}
 

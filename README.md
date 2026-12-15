@@ -1,11 +1,15 @@
 # TeslaBleHttpProxy (superdcat fork)
 
+> **Note:** This README describes the current development state (`main`, Docker `:edge`). For the latest release **2.5.0-tb.1** (Docker `:latest`) see the [README of 2.5.0-tb.1](https://github.com/superdcat/TeslaBleHttpProxy/blob/2.5.0-tb.1/README.md). What changed since then is listed in the [CHANGELOG](CHANGELOG.md). Sections marked *(unreleased)* are only in `:edge`.
+
 > **This is a maintained fork** of [wimaha/TeslaBleHttpProxy](https://github.com/wimaha/TeslaBleHttpProxy), with changes
 > ported from [Lenart12/TeslaBleHttpProxy](https://github.com/Lenart12/TeslaBleHttpProxy) (see [NOTICE](NOTICE)).
 > Docker image: **`ghcr.io/superdcat/tesla-ble-http-proxy`** (linux/amd64, arm64, arm/v7, arm/v6).
 >
-> - **Drop-in replacement for wimaha 2.3.0**: same routes, same response envelope, same accepted bodies — evcc and the
->   Jeedom plugin [Tesla BLE](https://jeedomdocs.decastro.fr/teslable/) keep working unchanged. Changes are additions only.
+> - **Drop-in replacement for wimaha 2.5.0**: same routes, same response envelope, same accepted bodies — evcc and the
+>   Jeedom plugin [Tesla BLE](https://jeedomdocs.decastro.fr/teslable/) keep working unchanged. Changes are additions only,
+>   apart from what wimaha 2.5.0 itself changed (for example `/gen_keys` and `/remove_keys` take `POST` only); the differences
+>   with wimaha 2.5.0 are listed in the [CHANGELOG](CHANGELOG.md).
 > - Built on the latest official [vehicle-command](https://github.com/teslamotors/vehicle-command) SDK.
 > - Adds: strict request body validation (no more false success), `GET /api/proxy/1/capabilities`, optional API token,
 >   `body_controller_state` through the BLE queue, abandoned requests no longer executed, and more vehicle commands
@@ -32,6 +36,7 @@ The program stores the received requests in a queue and processes them one by on
   - [Connection Status (superdcat fork)](#connection-status-superdcat-fork)
   - [Version of Proxy](#version-of-proxy)
   - [Capabilities of Proxy (superdcat fork)](#capabilities-of-proxy-superdcat-fork)
+  - [Status of Proxy and Vehicles](#status-of-proxy-and-vehicles)
 - [Troubleshooting](#troubleshooting)
 
 ## How to install
@@ -74,7 +79,7 @@ Note that you can optionally set environment variables to override the default b
 
 ### Build yourself
 
-You need Go 1.26 or newer (the `go` line of `go.mod`); the Docker image is built with `golang:1.27.1` (see the `Dockerfile`). Download the code and save it in a folder named 'TeslaBleHttpProxy'. From there, you can easily compile the program.
+You need Go 1.27 or newer (the `go` line of `go.mod`); the Docker image is built with `golang:1.27.2` (see the `Dockerfile`). Download the code and save it in a folder named 'TeslaBleHttpProxy'. From there, you can easily compile the program.
 
 ```
 go build .
@@ -155,8 +160,8 @@ By default the proxy has no authentication: anyone who can reach its port can se
 
 With a token set:
 
-- `/api/1/...` and `/api/proxy/1/...` require `Authorization: Bearer <token>`, except `/api/proxy/1/version` and `/api/proxy/1/capabilities`, which stay open.
-- The pages (`/dashboard`, `/logs`), `/api/logs*` and the key routes (`/gen_keys`, `/remove_keys`, `/activate_key`, `/send_key`) require HTTP Basic authentication: any user name, the token as password. A browser asks for it.
+- `/api/1/...` and `/api/proxy/1/...` require `Authorization: Bearer <token>`, except `/api/proxy/1/version` and `/api/proxy/1/capabilities`, which stay open, and the two status routes below, which are Basic.
+- The pages (`/dashboard`, `/logs`), `/api/logs*`, the status routes of the dashboard (`/api/proxy/1/status`, `/api/proxy/1/status/refresh`) and the key routes (`/gen_keys`, `/remove_keys`, `/activate_key`, `/send_key`) require HTTP Basic authentication: any user name, the token as password. A browser asks for it, and the dashboard replays it on its own requests. A Bearer token does not open these routes.
 - `/` (redirect) and `/static/` stay open.
 - A refused request gets HTTP 401, the usual envelope with `"reason":"unauthorized"` and a `WWW-Authenticate` header. Each refusal is logged (method, route, client address; never the credentials).
 
@@ -191,7 +196,7 @@ The program uses the same interfaces as the Tesla [Fleet API](https://developer.
 - door_lock
 - door_unlock
 - set_sentry_mode
-- set_temps (superdcat fork)
+- set_temps
 - set_preconditioning_max (superdcat fork)
 - set_climate_keeper_mode (superdcat fork)
 - set_cabin_overheat_protection (superdcat fork)
@@ -201,10 +206,10 @@ The program uses the same interfaces as the Tesla [Fleet API](https://developer.
 - remote_seat_cooler_request (superdcat fork)
 - remote_auto_seat_climate_request (superdcat fork)
 - remote_steering_wheel_heater_request (superdcat fork)
-- actuate_trunk (superdcat fork)
+- actuate_trunk
 - window_control (superdcat fork)
-- add_charge_schedule (superdcat fork)
-- remove_charge_schedule (superdcat fork)
+- add_charge_schedule
+- remove_charge_schedule
 - set_scheduled_charging (superdcat fork)
 - charge_max_range (superdcat fork)
 - charge_standard (superdcat fork)
@@ -216,7 +221,7 @@ The program uses the same interfaces as the Tesla [Fleet API](https://developer.
 - remove_precondition_schedule (superdcat fork)
 - set_scheduled_departure (superdcat fork)
 
-By default, the program will return immediately after sending the command to the vehicle. If you want to wait for the command to complete, you can set the `wait` parameter to `true`.
+By default, the program will return immediately after sending the command to the vehicle. If you want to wait for the command to complete, you can set the `wait` parameter to `true`. Without `wait=true`, a request is answered with success as soon as it is queued, so an invalid body of `add_charge_schedule` or `remove_charge_schedule` is only reported (with a reason) when `wait=true` is set.
 
 **Wake Up Behavior:** Commands **automatically wake up** the vehicle if it is asleep. You don't need to manually wake the vehicle or use any parameters - the proxy handles this automatically to ensure commands execute successfully.
 
@@ -236,10 +241,27 @@ Stop charging:
 Set charging amps to 5A:
 `http://localhost:8080/api/1/vehicles/{VIN}/command/set_charging_amps` with body `{"charging_amps": "5"}`
 
+Set the charge limit to 80 %:
+`http://localhost:8080/api/1/vehicles/{VIN}/command/set_charge_limit` with body `{"percent": 80}`
+
+Turn Sentry Mode on (`false` turns it off):
+`http://localhost:8080/api/1/vehicles/{VIN}/command/set_sentry_mode` with body `{"on": true}`
+
+Set cabin temperature to 21 °C (Celsius, 15-28; `passenger_temp` is optional and defaults to `driver_temp`):
+`http://localhost:8080/api/1/vehicles/{VIN}/command/set_temps` with body `{"driver_temp": 21, "passenger_temp": 21}`
+
+Open or close the rear trunk (`front` opens the frunk; it cannot be closed remotely):
+`http://localhost:8080/api/1/vehicles/{VIN}/command/actuate_trunk` with body `{"which_trunk": "rear"}`
+
+Notes on these two commands:
+- Both need a key with the **Owner** role. The car refuses them for a Charging Manager key.
+- `rear` is a **toggle**: it opens a closed trunk and closes an open one. A failed `rear` command is not retried, because the car may already have moved the trunk before the reply was lost; it is reported as `result: false`. Read `closure_statuses.rear_trunk` from `body_controller_state` before sending it again.
+- An invalid body (for example `driver_temp` out of range) is rejected with `result: false` before the proxy connects to the car, so it does not wake the car.
+
 Explicitly wake up the vehicle:
 `http://localhost:8080/api/1/vehicles/{VIN}/command/wake_up`
 
-Set the cabin temperature (superdcat fork):
+Set the cabin temperature:
 `http://localhost:8080/api/1/vehicles/{VIN}/command/set_temps` with body `{"driver_temp": 21.5, "passenger_temp": 20}`
 
 `driver_temp` is required; `passenger_temp` is optional and defaults to the driver setpoint. Values are in degrees Celsius (15 to 28, inclusive), whatever the region of the vehicle, as a number or a numeric string with a decimal point (`"21.5"`, not `"21,5"`). Other values are refused with HTTP 503 before the command is queued. These commands need the Owner role (a Charging Manager key is refused by the vehicle).
@@ -291,7 +313,7 @@ Heat the steering wheel (superdcat fork):
 
 All the keys are required. The integer keys (`heater`, `level`, `seat_position`, `seat_cooler_level`, `auto_seat_position`) accept an integer or an integer string (`2.0` is accepted); fractions and out-of-range values are refused with HTTP 503 before the command is queued. `auto_climate_on` and `on` accept a boolean or `"true"`/`"false"`. There is no alias: `remote_seat_heater_request` does not read `seat_position`. The climate must be on, as documented by the Fleet API. Seats of the third row and the second row backrests only exist on equipped models; otherwise the vehicle refuses the command. These commands are expected to need the Owner role (a Charging Manager key should be refused by the vehicle).
 
-Open the rear trunk or the frunk (superdcat fork):
+Open the rear trunk or the frunk:
 `http://localhost:8080/api/1/vehicles/{VIN}/command/actuate_trunk` with body `{"which_trunk": "rear"}` or `{"which_trunk": "front"}`
 
 `which_trunk` is required (there is no default: an empty body is refused with HTTP 503 before the command is queued). `rear` **toggles** the trunk: it opens a closed trunk and closes an open power trunk, so read `body_controller_state` (`closure_statuses.rear_trunk`) before sending it again. A failure of `rear` is **never retried** (a retry after a lost reply would undo the opening) and may close the BLE connection (the next command then reconnects, which takes a few seconds); with `wait=false` no error is reported at all, so do not resend blindly. `front` opens the frunk; there is no remote way to close it, and it keeps the 3 attempts of the other commands.
@@ -301,10 +323,10 @@ Vent or close the windows (superdcat fork):
 
 `command` is required. `lat` and `lon` (degrees, `lat` -90 to 90, `lon` -180 to 180) are accepted for compatibility with the Fleet API and validated, but **not sent** to the vehicle, which needs no position over BLE: omit them. A request body is logged by the proxy, so avoid sending coordinates. These two commands wake the vehicle up like the others, are expected to need the Owner role (a Charging Manager key should be refused by the vehicle), and open the vehicle to anyone who can reach the proxy: set an `apiToken`. Values of `which_trunk` and `command` are case-insensitive and surrounding spaces are ignored; anything else is refused with HTTP 503.
 
-Add a charge schedule (superdcat fork):
+Add a charge schedule:
 `http://localhost:8080/api/1/vehicles/{VIN}/command/add_charge_schedule` with body `{"id": 1767225600, "days_of_week": "mon,wed,fri", "start_time": 1380, "end_time": 360, "enabled": true, "lat": 48.8566, "lon": 2.3522}`
 
-Remove a charge schedule (superdcat fork):
+Remove a charge schedule:
 `http://localhost:8080/api/1/vehicles/{VIN}/command/remove_charge_schedule` with body `{"id": 1767225600}`
 
 Set the scheduled charging (superdcat fork):
@@ -398,6 +420,10 @@ Read `tire_pressure` and `software_update` in a request of their own, not togeth
 
 The body controller state is fetched from the vehicle and returnes the state of the body controller. The request does not wake up the vehicle. In this fork it goes through the BLE command queue (VCSEC domain): it waits for the command in progress and reuses its connection for the same VIN, and answers `503` with `context deadline exceeded` when the queue stays busy for more than 15 seconds (`features.body_controller_state_queued` in the capabilities). The following information is returned:
 
+*(since 2.5.0)*
+
+The request goes through the same queue as commands, so there is only ever one Bluetooth connection to the vehicle. If a connection is already open, it is answered on it right away. If the proxy is busy with another command (for example retrying while the vehicle is out of range), the request waits for at most 15 seconds and then answers with an error.
+
 - `vehicleLockState`
   - `VEHICLELOCKSTATE_UNLOCKED`
   - `VEHICLELOCKSTATE_LOCKED`
@@ -464,13 +490,27 @@ The route answers without a vehicle, without Bluetooth and without an installed 
 - `version`, `flavor`: as in the version route.
 - `commands`: the Fleet vehicle commands supported by the proxy (the legacy route commands `vehicle_data` and `session_info` are not listed).
 - `vehicle_data_endpoints`: the endpoints accepted by `vehicle_data`.
-- `proxy_routes`: the proxy-specific routes under `/api/proxy/1/` (last path segment): `capabilities`, `connection_status` and `version`.
+- `proxy_routes`: the proxy-specific routes under `/api/proxy/1/` (last path segment): `capabilities`, `connection_status`, `refresh` (`/status/refresh`), `status` and `version`.
 - `features`: `strict_body_validation`, `body_controller_state_queued`, `auth_required`.
 - `key_role`: role of the active key (`owner` or `charging_manager`), or an empty string when no key is installed for it.
 
 `auth_required` is `true` when `apiToken` is set. The version and capabilities routes stay open with a token (`key_role` included), so that a client can discover the proxy before sending its token.
 
 The lists are sorted but must be read as sets (the order is not part of the contract). The wimaha and Lenart12 proxies answer 404 on this route.
+
+### Status of Proxy and Vehicles
+
+*(since 2.5.0)*
+
+The dashboard (`http://localhost:8080/dashboard`) shows the status of the proxy and of each vehicle it has talked to: connection, sleep state, battery and charging, climate, lock state, and the last successful contact and last error. Every block shows when its data was fetched. Opening or auto-updating the dashboard never contacts the vehicle; it only shows what the proxy already knows, for example from evcc polling `vehicle_data`. **Refresh** fetches current data without waking the vehicle; **Wake & refresh** wakes it first (after a confirmation).
+
+The same information as JSON, without contacting the vehicle:
+`http://localhost:8080/api/proxy/1/status`
+
+To fetch current `charge_state` and `climate_state` for the dashboard (bypasses the cache, the result is cached like any `vehicle_data` response):
+`POST http://localhost:8080/api/proxy/1/status/refresh` with form fields `vin` and `wakeup` (`true` wakes the vehicle if it is asleep, default `false`).
+
+**Login (superdcat fork):** with an [`apiToken`](#authentication-optional-superdcat-fork) set, the dashboard and these two endpoints require HTTP Basic authentication (any user name, the token as password), like `/api/logs`. Without it, like the rest of the API, they have no authentication: anyone who can reach the proxy on your network can see the VIN, battery, charging and climate data, and can wake the vehicle or send commands. Only websites opened in a browser are blocked from doing this (see [Dashboard buttons return 403 Forbidden](#dashboard-buttons-return-403-forbidden)). Run the proxy only in a network you trust, and do not expose its port to the internet; if you need remote access, put it behind a VPN or a reverse proxy with authentication.
 
 ## Troubleshooting
 
@@ -501,3 +541,19 @@ Due to BLE's power-saving design, Tesla vehicles may terminate connections after
 **Fix:** Close the Tesla app on mobile phones when not needed, especially if you're also wearing a smartwatch with the Tesla app. The proxy counts as one device, so limit other active BLE connections accordingly.
 
 This is a Tesla vehicle constraint, not a limitation of TeslaBleHttpProxy.
+
+### Sharing the Bluetooth adapter with other services
+
+*(since 2.5.0)*
+
+By default the proxy keeps the Bluetooth adapter for itself while it runs, so other Bluetooth services on the same host (for example a door lock using BlueZ) report "No Bluetooth adapters found". Set [`releaseAdapterWhenIdle=true`](docs/environment_variables.md#releaseadapterwhenidle) to hand the adapter back whenever no connection to the car is open, and a lower [`connectionTimeout`](docs/environment_variables.md#connectiontimeout) such as `10` to free it sooner after a command.
+
+### Dashboard buttons return 403 Forbidden
+
+*(since 2.5.0)*
+
+The proxy rejects state-changing requests that a browser sends from another website, so a page you visit cannot change your keys or send commands to the car. If you open the dashboard through a reverse proxy over plain HTTP that rewrites the `Host` header, your own requests can look cross-site too. Set the [`trustedOrigins`](docs/environment_variables.md#trustedorigins) environment variable to the address you open in the browser, e.g. `trustedOrigins=http://nas.local:8080`. Over HTTPS this is not needed.
+
+The same applies to custom web pages or browser tools that call the API with `POST` from another origin: they get `403` unless their origin is listed in `trustedOrigins`.
+
+The key management endpoints `/gen_keys` and `/remove_keys` accept `POST` only. Scripts that called them with `GET`, as older versions allowed, must switch to `POST`.

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"testing"
 
 	"github.com/teslamotors/vehicle-command/pkg/protocol"
@@ -43,6 +44,25 @@ func TestLinkedBLELibraryKeepsWimahaConnectFix(t *testing.T) {
 	dep := linkedModule(t, "github.com/go-ble/ble")
 	if dep.Replace == nil || dep.Replace.Path != "github.com/wimaha/ble_BleConnectFix" {
 		t.Fatalf("github.com/go-ble/ble must be replaced by github.com/wimaha/ble_BleConnectFix, got %+v", dep.Replace)
+	}
+}
+
+// The pseudo-version of the BLE fix must be the one of wimaha 2.5.0 or newer (20261018210806): it
+// reopens the adapter (HCIDEVUP) after it was closed, which releaseAdapterWhenIdle needs. The
+// version before it leaves the adapter down once the proxy gave it back.
+func TestLinkedBLELibraryReopensAdapter(t *testing.T) {
+	const minTimestamp = "20261018210806"
+	dep := linkedModule(t, "github.com/go-ble/ble")
+	if dep.Replace == nil {
+		t.Fatal("github.com/go-ble/ble is not replaced")
+	}
+	// v0.0.0-<timestamp>-<commit>
+	parts := strings.Split(dep.Replace.Version, "-")
+	if len(parts) != 3 || len(parts[1]) != len(minTimestamp) {
+		t.Fatalf("replace version %q is not a pseudo-version v0.0.0-<timestamp>-<commit>", dep.Replace.Version)
+	}
+	if parts[1] < minTimestamp {
+		t.Errorf("replace version %q is older than %s: the adapter would not be reopened after releaseAdapterWhenIdle", dep.Replace.Version, minTimestamp)
 	}
 }
 

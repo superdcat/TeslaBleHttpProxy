@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -72,10 +71,10 @@ func TestCapabilitiesEnvelope(t *testing.T) {
 func TestCapabilitiesWithoutBLE(t *testing.T) {
 	t.Chdir(t.TempDir())
 
-	previousInstance, previousEnqueue := control.BleControlInstance, enqueueCommand
-	t.Cleanup(func() { control.BleControlInstance, enqueueCommand = previousInstance, previousEnqueue })
-	control.BleControlInstance = nil
-	enqueueCommand = func(context.Context, string, string, map[string]interface{}, *models.ApiResponse, bool) error {
+	previousInstance, previousEnqueue := control.Instance(), enqueueCommand
+	t.Cleanup(func() { control.Replace(previousInstance); enqueueCommand = previousEnqueue })
+	control.Replace(nil)
+	enqueueCommand = func(*control.BleControl, string, string, map[string]interface{}, *models.ApiResponse, bool) error {
 		t.Errorf("capabilities must not queue any BLE command")
 		return nil
 	}
@@ -116,9 +115,9 @@ func TestCapabilitiesAnnouncedCommandsAreRouted(t *testing.T) {
 }
 
 func TestCapabilitiesAnnouncedEndpointsAreServed(t *testing.T) {
-	previous := control.BleControlInstance
-	t.Cleanup(func() { control.BleControlInstance = previous })
-	control.BleControlInstance = nil
+	previous := control.Instance()
+	t.Cleanup(func() { control.Replace(previous) })
+	control.Replace(nil)
 
 	router := mux.NewRouter()
 	router.HandleFunc("/api/1/vehicles/{vin}/vehicle_data", VehicleData).Methods("GET")

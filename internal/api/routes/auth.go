@@ -23,18 +23,20 @@ const (
 // routeAccess classifies routes by path template; any other route needs the Bearer token, so a
 // route added later is protected until it is classified here.
 var routeAccess = map[string]access{
-	"/api/proxy/1/version":      accessOpen,
-	"/api/proxy/1/capabilities": accessOpen,
-	"/static/":                  accessOpen, // stylesheet of the pages
-	"/":                         accessOpen, // redirect to /dashboard
-	"/dashboard":                accessBasic,
-	"/logs":                     accessBasic,
-	"/api/logs":                 accessBasic,
-	"/api/logs/stats":           accessBasic,
-	"/gen_keys":                 accessBasic,
-	"/remove_keys":              accessBasic,
-	"/activate_key":             accessBasic,
-	"/send_key":                 accessBasic,
+	"/api/proxy/1/version":        accessOpen,
+	"/api/proxy/1/capabilities":   accessOpen,
+	"/static/":                    accessOpen, // stylesheet of the pages
+	"/":                           accessOpen, // redirect to /dashboard
+	"/dashboard":                  accessBasic,
+	"/logs":                       accessBasic,
+	"/api/logs":                   accessBasic,
+	"/api/logs/stats":             accessBasic,
+	"/api/proxy/1/status":         accessBasic, // dashboard status (wimaha 2.5.0), D-1024-02
+	"/api/proxy/1/status/refresh": accessBasic, // the dashboard fetches it with the browser's Basic credentials
+	"/gen_keys":                   accessBasic,
+	"/remove_keys":                accessBasic,
+	"/activate_key":               accessBasic,
+	"/send_key":                   accessBasic,
 }
 
 const (
@@ -93,7 +95,9 @@ func requireAPIToken(next http.Handler) http.Handler {
 
 // authorized checks the credentials of the scheme expected by class: Bearer only for API routes
 // (a browser never sends it on its own, so no cross-site request can reuse it), Basic only for
-// browser routes (password = token, any user name).
+// browser routes (password = token, any user name). A browser replays Basic credentials on its
+// own, so the state-changing Basic routes (POST /gen_keys, /status/refresh...) rely on the
+// cross-origin protection of SetupRoutes, which runs before this check (D-1024-02).
 func authorized(r *http.Request, class access, token config.APIToken) bool {
 	if class == accessBasic {
 		_, password, ok := r.BasicAuth()

@@ -9,8 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/teslamotors/vehicle-command/pkg/connector/ble"
-	"github.com/teslamotors/vehicle-command/pkg/vehicle"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/logging"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/tesla/commands"
@@ -34,15 +32,15 @@ func useFakeVehicle(t *testing.T) *fakeVehicle {
 	fake := &fakeVehicle{}
 	previousConnect, previousSend := tryConnectToVehicle, sendCommand
 	t.Cleanup(func() { tryConnectToVehicle, sendCommand = previousConnect, previousSend })
-	tryConnectToVehicle = func(_ *BleControl, ctx context.Context, command *commands.Command) (*ble.Connection, *vehicle.Vehicle, bool, error) {
+	tryConnectToVehicle = func(_ *BleControl, ctx context.Context, command *commands.Command) (Car, bool, error) {
 		fake.connects = append(fake.connects, command.Command)
 		if fake.connect == nil {
-			return nil, nil, false, errors.New("fake: no vehicle")
+			return nil, false, errors.New("fake: no vehicle")
 		}
 		retry, err := fake.connect(ctx)
-		return nil, nil, retry, err
+		return nil, retry, err
 	}
-	sendCommand = func(command *commands.Command, ctx context.Context, _ *vehicle.Vehicle) (bool, error) {
+	sendCommand = func(command *commands.Command, ctx context.Context, _ commands.Vehicle) (bool, error) {
 		fake.sends = append(fake.sends, command.Command)
 		if fake.send == nil {
 			return false, nil
@@ -53,7 +51,8 @@ func useFakeVehicle(t *testing.T) *fakeVehicle {
 }
 
 func newTestQueue() *BleControl {
-	return &BleControl{commandStack: make(chan commands.Command, 50), providerStack: make(chan commands.Command)}
+	// fork: Timing is set (UC1024): the waits come from bc.Timing since wimaha 2.5.0, zero means no wait.
+	return &BleControl{commandStack: make(chan commands.Command, 50), providerStack: make(chan commands.Command), Timing: DefaultTiming}
 }
 
 // assertFinished checks that the waiting handler was released with a failure.
@@ -122,10 +121,10 @@ func TestAbandonedCommandIsSkippedAtDequeue(t *testing.T) {
 	ctx, hangUp := context.WithCancel(context.Background())
 	abandoned := models.NewApiResponse(ctx)
 	live := models.NewApiResponse(context.Background())
-	if err := bc.PushCommand(context.Background(), "door_unlock", testVIN, nil, abandoned, true); err != nil {
+	if err := bc.PushCommand("door_unlock", testVIN, nil, abandoned, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := bc.PushCommand(context.Background(), "flash_lights", testVIN, nil, live, true); err != nil {
+	if err := bc.PushCommand("flash_lights", testVIN, nil, live, true); err != nil {
 		t.Fatal(err)
 	}
 	hangUp() // the client gives up while the command waits in the queue
@@ -158,9 +157,9 @@ func TestAbandonedCommandIsSkippedInOperatedConnection(t *testing.T) {
 	bc := newTestQueue()
 	first := &commands.Command{Command: "flash_lights", Vin: testVIN, Response: models.NewApiResponse(context.Background())}
 	abandoned := models.NewApiResponse(canceledContext())
-	_ = bc.PushCommand(context.Background(), "door_unlock", otherVIN, nil, abandoned, true)
-	_ = bc.PushCommand(context.Background(), "honk_horn", testVIN, nil, nil, true)
-	_ = bc.PushCommand(context.Background(), "flash_lights", otherVIN, nil, nil, true) // new VIN: ends the connection
+	_ = bc.PushCommand("door_unlock", otherVIN, nil, abandoned, true)
+	_ = bc.PushCommand("honk_horn", testVIN, nil, nil, true)
+	_ = bc.PushCommand("flash_lights", otherVIN, nil, nil, true) // new VIN: ends the connection
 
 	retry := bc.operateConnection(nil, first)
 
@@ -180,7 +179,7 @@ func TestAbandonedCommandIsNotSentAfterConnecting(t *testing.T) {
 	fake := useFakeVehicle(t)
 	command := &commands.Command{Command: "door_unlock", Vin: testVIN, Response: models.NewApiResponse(canceledContext())}
 
-	retry, err, _ := (&BleControl{}).ExecuteCommand(nil, command, context.Background())
+	retry, err, _ := newTestQueue().ExecuteCommand(nil, command, context.Background())
 
 	if retry != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("ExecuteCommand = (%v, %v), want (nil, context canceled)", retry, err)
@@ -216,7 +215,7 @@ func TestRetriesStopWhenClientHangsUp(t *testing.T) {
 			command := &commands.Command{Command: "door_unlock", Vin: testVIN, Response: models.NewApiResponse(ctx)}
 
 			begin := time.Now()
-			retry, err, _ := (&BleControl{}).ExecuteCommand(nil, command, context.Background())
+			retry, err, _ := newTestQueue().ExecuteCommand(nil, command, context.Background())
 
 			if elapsed := time.Since(begin); elapsed > 2*time.Second {
 				t.Errorf("stopped after %v, want before the 3 s back-off ends", elapsed)
@@ -255,7 +254,7 @@ func TestConnectionRetriesStopWhenClientHangsUp(t *testing.T) {
 			command := &commands.Command{Command: "door_unlock", Vin: testVIN, Response: models.NewApiResponse(ctx)}
 
 			begin := time.Now()
-			retry := (&BleControl{}).connectToVehicleAndOperateConnection(command)
+			retry := newTestQueue().connectToVehicleAndOperateConnection(command)
 
 			if elapsed := time.Since(begin); elapsed > 2*time.Second {
 				t.Errorf("stopped after %v, want before the 3 s back-off ends", elapsed)
@@ -274,7 +273,7 @@ func TestDetachedCommandIsAlwaysExecuted(t *testing.T) {
 	mark := logMark(t)
 	fake := useFakeVehicle(t)
 	bc := newTestQueue()
-	_ = bc.PushCommand(context.Background(), "door_lock", testVIN, nil, nil, true)
+	_ = bc.PushCommand("door_lock", testVIN, nil, nil, true)
 
 	bc.serveNextCommand(nil)
 	if !slices.Equal(fake.connects, []string{"door_lock"}) {
@@ -290,26 +289,28 @@ func TestDetachedCommandIsAlwaysExecuted(t *testing.T) {
 	}
 }
 
-func TestPushCommandGivesUpWhenClientIsGone(t *testing.T) {
-	for i := 0; i < 50; i++ {
-		free := &BleControl{commandStack: make(chan commands.Command, 1)}
-		if err := free.PushCommand(canceledContext(), "door_unlock", testVIN, nil, nil, true); !errors.Is(err, context.Canceled) || len(free.commandStack) != 0 {
-			t.Fatalf("canceled before, iteration %d: err %v, queued %d; want context canceled, nothing queued", i, err, len(free.commandStack))
-		}
-	}
-
-	bc := &BleControl{commandStack: make(chan commands.Command, 1)}
-
+// fork: D-1024-01. PushCommand never blocks since wimaha 2.5.0: a full queue answers at once, the
+// command is not queued and, when somebody waits for it, its response is finished with the reason.
+func TestPushCommandAnswersAtOnceWhenQueueIsFull(t *testing.T) {
+	bc := &BleControl{commandStack: make(chan commands.Command, 1), Timing: DefaultTiming}
 	bc.commandStack <- commands.Command{Command: "flash_lights"} // queue full
-	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(50*time.Millisecond, cancel)
-	if err := bc.PushCommand(ctx, "door_unlock", testVIN, nil, nil, true); !errors.Is(err, context.Canceled) || len(bc.commandStack) != 1 {
-		t.Errorf("queue full: err %v, queued %d; want context canceled, nothing more queued", err, len(bc.commandStack))
+
+	begin := time.Now()
+	if err := bc.PushCommand("door_unlock", testVIN, nil, nil, true); !errors.Is(err, errQueueFull) || len(bc.commandStack) != 1 {
+		t.Errorf("queue full, wait=false: err %v, queued %d; want %v, nothing more queued", err, len(bc.commandStack), errQueueFull)
+	}
+	response := models.NewApiResponse(context.Background())
+	if err := bc.PushCommand("door_unlock", testVIN, nil, response, true); !errors.Is(err, errQueueFull) || len(bc.commandStack) != 1 {
+		t.Errorf("queue full, wait=true: err %v, queued %d; want %v, nothing more queued", err, len(bc.commandStack), errQueueFull)
+	}
+	assertFinished(t, response, "command queue is full, the vehicle is not reachable at the moment")
+	if elapsed := time.Since(begin); elapsed > time.Second {
+		t.Errorf("PushCommand blocked %v on a full queue", elapsed)
 	}
 
 	// A command accepted by the queue has not been sent yet.
 	free := &BleControl{commandStack: make(chan commands.Command, 1)}
-	if err := free.PushCommand(context.Background(), "door_unlock", testVIN, nil, nil, true); err != nil {
+	if err := free.PushCommand("door_unlock", testVIN, nil, nil, true); err != nil {
 		t.Fatalf("PushCommand: %v", err)
 	}
 	if queued := <-free.commandStack; queued.SendAttempts != 0 {
@@ -349,8 +350,8 @@ func TestClosedPipeInOperatedConnectionReleasesHandler(t *testing.T) {
 	bc := newTestQueue()
 	first := &commands.Command{Command: "flash_lights", Vin: testVIN, Response: models.NewApiResponse(context.Background())}
 	waiting := models.NewApiResponse(context.Background())
-	_ = bc.PushCommand(context.Background(), "door_lock", testVIN, nil, waiting, true)
-	_ = bc.PushCommand(context.Background(), "flash_lights", otherVIN, nil, nil, true) // new VIN: ends the connection
+	_ = bc.PushCommand("door_lock", testVIN, nil, waiting, true)
+	_ = bc.PushCommand("flash_lights", otherVIN, nil, nil, true) // new VIN: ends the connection
 
 	if retry := bc.operateConnection(nil, first); retry == nil || retry.Vin != otherVIN {
 		t.Fatalf("operateConnection returned %+v, want the command of the other VIN", retry)
@@ -373,7 +374,7 @@ func TestExecuteCommandSendsNotRetriedErrorOnce(t *testing.T) {
 	command := &commands.Command{Command: "actuate_trunk", Vin: testVIN, Body: map[string]interface{}{"which_trunk": "rear"}, Response: response}
 
 	start := time.Now()
-	retryCommand, err, _ := (&BleControl{}).ExecuteCommand(nil, command, context.Background())
+	retryCommand, err, _ := newTestQueue().ExecuteCommand(nil, command, context.Background())
 
 	if err == nil || !strings.Contains(err.Error(), "closed pipe") {
 		t.Errorf("ExecuteCommand error = %v, want the closed pipe error", err)

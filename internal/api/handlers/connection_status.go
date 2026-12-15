@@ -29,7 +29,8 @@ func ConnectionStatus(w http.ResponseWriter, r *http.Request) {
 	SetCacheControl(w, 0)
 	defer commonDefer(w, &response)
 
-	if !checkBleControl(&response) {
+	bc := bleControl(&response)
+	if bc == nil {
 		return
 	}
 
@@ -37,7 +38,7 @@ func ConnectionStatus(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	drainBody(r)
 	apiResponse := models.NewApiResponse(ctx)
-	err := enqueueCommand(ctx, commands.ConnectionStatusCommand, vin, nil, apiResponse, false)
+	err := enqueueCommand(bc, commands.ConnectionStatusCommand, vin, nil, apiResponse, false)
 	if err == nil {
 		err = waitForCommand(ctx, apiResponse)
 	}

@@ -251,7 +251,7 @@ func TestSupportedCommandsKeep230Route(t *testing.T) {
 }
 
 // AC1, AC2, AC3, AC5: valid and invalid bodies of the 14 commands, checked before queuing
-// (ValidateCommandBody) and again at execution (run), without vehicle or BLE adapter.
+// (ValidateBody) and again at execution (run), without vehicle or BLE adapter.
 func TestCommandBodies(t *testing.T) {
 	const missingAmps = "invalid request body: charging_amps missing"
 	tests := []bodyCase{
@@ -582,9 +582,9 @@ func TestCommandBodies(t *testing.T) {
 			body := decodeBody(t, tt.body)
 
 			before := maps.Clone(body) // values are scalars: a shallow copy is enough
-			validateErr := ValidateCommandBody(tt.command, body)
+			validateErr := ValidateBody(tt.command, body)
 			if !reflect.DeepEqual(before, body) {
-				t.Errorf("ValidateCommandBody modified the body: %v, was %v", body, before)
+				t.Errorf("ValidateBody modified the body: %v, was %v", body, before)
 			}
 			// As handlers.Command: the validated body is completed once, then run replays it.
 			queued := body
@@ -601,7 +601,7 @@ func TestCommandBodies(t *testing.T) {
 			}
 
 			if tt.reason != "" {
-				for name, err := range map[string]error{"ValidateCommandBody": validateErr, "run": runErr} {
+				for name, err := range map[string]error{"ValidateBody": validateErr, "run": runErr} {
 					if err == nil || err.Error() != tt.reason {
 						t.Errorf("%s error = %v, want %q", name, err, tt.reason)
 					}
@@ -619,7 +619,7 @@ func TestCommandBodies(t *testing.T) {
 			}
 
 			if validateErr != nil {
-				t.Errorf("ValidateCommandBody error = %v, want nil", validateErr)
+				t.Errorf("ValidateBody error = %v, want nil", validateErr)
 			}
 			if runErr != nil || retry {
 				t.Errorf("run = (%t, %v), want (false, nil)", retry, runErr)

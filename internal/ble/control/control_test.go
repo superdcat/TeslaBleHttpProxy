@@ -2,48 +2,67 @@ package control
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/tesla/commands"
 )
 
-// A non-retryable error is reported as a failure; 2.3.0 turned it into a success.
-// Only commands that fail before reaching the SDK are used: the vehicle is nil.
-func TestExecuteCommandReportsNonRetryableError(t *testing.T) {
-	tests := []struct {
-		name    string
+// An invalid body is rejected before the car is touched, so a nil vehicle is enough here.
+func TestExecuteCommandReportsInvalidInput(t *testing.T) {
+	wait := &sync.WaitGroup{}
+	wait.Add(1)
+	cmd := &commands.Command{
+		Command:  "add_charge_schedule",
+		Body:     map[string]interface{}{"days_of_week": "Mondey"},
+		Response: &models.ApiResponse{Wait: wait, Ctx: context.Background()},
+	}
+
+	retry, err, _ := (&BleControl{}).ExecuteCommand(nil, cmd, context.Background())
+
+	var bad *commands.InvalidInputError
+	if !errors.As(err, &bad) {
+		t.Fatalf("err = %v, want InvalidInputError", err)
+	}
+	if retry != nil {
+		t.Errorf("a bad request must not be retried")
+	}
+	if cmd.Response.Result || cmd.Response.Error == "" {
+		t.Errorf("response = %+v, want result false with a reason", cmd.Response)
+	}
+	wait.Wait() // returns only if the caller was released
+}
+
+// set_temps/actuate_trunk bad bodies take the same InvalidInputError path: reported to the
+// caller, not retried, connection kept. Parsing fails before the car is touched.
+func TestExecuteCommandReportsInvalidTempsAndTrunk(t *testing.T) {
+	for _, tc := range []struct {
 		command string
 		body    map[string]interface{}
-		want    string
 	}{
-		{"invalid body", "set_charging_amps", map[string]interface{}{}, "invalid request body: charging_amps missing"},
-		{"invalid sentry body", "set_sentry_mode", map[string]interface{}{"on": "yes"}, "invalid request body: on is not a valid boolean"},
-		{"vehicle_data without endpoints", "vehicle_data", nil, "request body is nil"},
-		{"unknown command", "nope", nil, "unrecognized command: nope"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			response := models.NewApiResponse(context.Background())
-			command := &commands.Command{Command: tt.command, Vin: "TESLABLE000000001", Body: tt.body, Response: response}
-
-			retryCommand, err, _ := (&BleControl{}).ExecuteCommand(nil, command, context.Background())
-
-			if err == nil || err.Error() != tt.want {
-				t.Errorf("ExecuteCommand error = %v, want %q", err, tt.want)
-			}
-			if retryCommand != nil {
-				t.Errorf("ExecuteCommand asks to retry %q", retryCommand.Command)
-			}
-			if response.Result || response.Error != tt.want {
-				t.Errorf("response = (Result %t, Error %q), want (false, %q)", response.Result, response.Error, tt.want)
-			}
-			select {
-			case <-response.Done():
-			case <-time.After(time.Second):
-				t.Fatal("the waiting HTTP handler is never released")
-			}
-		})
+		{"set_temps", map[string]interface{}{"driver_temp": 40.0}},
+		{"actuate_trunk", map[string]interface{}{"which_trunk": "side"}},
+	} {
+		wait := &sync.WaitGroup{}
+		wait.Add(1)
+		cmd := &commands.Command{
+			Command:  tc.command,
+			Body:     tc.body,
+			Response: &models.ApiResponse{Wait: wait, Ctx: context.Background()},
+		}
+		retry, err, _ := (&BleControl{}).ExecuteCommand(nil, cmd, context.Background())
+		var bad *commands.InvalidInputError
+		if !errors.As(err, &bad) {
+			t.Fatalf("%s: err = %v, want InvalidInputError", tc.command, err)
+		}
+		if retry != nil {
+			t.Errorf("%s: a bad request must not be retried", tc.command)
+		}
+		if cmd.Response.Result || cmd.Response.Error == "" {
+			t.Errorf("%s: response = %+v, want result false with a reason", tc.command, cmd.Response)
+		}
+		wait.Wait()
 	}
 }

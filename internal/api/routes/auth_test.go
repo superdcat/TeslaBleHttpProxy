@@ -38,7 +38,7 @@ func newServedRouter() *mux.Router {
 		"html/dashboard.html": {Data: []byte("")},
 		"html/logs.html":      {Data: []byte("")},
 	}
-	return SetupRoutes(static, html)
+	return newRouter(static, html)
 }
 
 // useToken loads a configuration with raw as apiToken ("" = disabled) for one test.
@@ -54,10 +54,10 @@ func useToken(t *testing.T, raw string) {
 func isolate(t *testing.T) {
 	t.Helper()
 	t.Chdir(t.TempDir())
-	previous := control.BleControlInstance
-	control.BleControlInstance = nil
+	previous := control.Instance()
+	control.Replace(nil)
 	t.Cleanup(func() {
-		control.BleControlInstance = previous
+		control.Replace(previous)
 		models.MainMessageStack.PopAll()
 	})
 }
@@ -84,12 +84,16 @@ func frozenRoutes() []routeCase {
 		{"GET", "/api/proxy/1/vehicles/" + testVIN + "/connection_status", "", accessBearer, 503, notInitialized("connection_status"), ""},
 		{"GET", "/api/proxy/1/version", "", accessOpen, 200, `{"response":{"result":true,"reason":"The request was successfully processed.","vin":"","command":"","response":{"version":*`, ""},
 		{"GET", "/api/proxy/1/capabilities", "", accessOpen, 200, `{"response":{"result":true,"reason":"The request was successfully processed.","vin":"","command":"capabilities"*`, ""},
+		// fork: the routes of the dashboard status (wimaha 2.5.0) are browser routes, Basic (D-1024-02).
+		{"GET", "/api/proxy/1/status", "", accessBasic, 200, `{"response":{"result":true,"reason":"The request was successfully processed.","vin":"","command":"","response":{"proxy":*`, ""},
+		{"POST", "/api/proxy/1/status/refresh", "vin=nope", accessBasic, 503, `{"response":{"result":false,"reason":"A VIN has 17 characters (letters and digits, no I, O or Q).","vin":"NOPE","command":"vehicle_data"}}` + "\n", ""},
 		{"GET", "/dashboard", "", accessBasic, 200, "page", ""},
 		{"GET", "/logs", "", accessBasic, 200, "page", ""},
 		{"GET", "/api/logs?limit=1", "", accessBasic, 200, "[*", ""},
 		{"GET", "/api/logs/stats", "", accessBasic, 200, `{*`, ""},
-		{"GET", "/gen_keys?role=nope", "", accessBasic, 303, "", "/dashboard"},
-		{"GET", "/remove_keys", "", accessBasic, 303, "", "/dashboard"},
+		// fork: the key routes take POST only since wimaha 2.5.0 (D-1024-06), the role in the form.
+		{"POST", "/gen_keys", "role=nope", accessBasic, 303, "", "/dashboard"},
+		{"POST", "/remove_keys", "role=nope", accessBasic, 303, "", "/dashboard"},
 		{"POST", "/activate_key", "role=nope", accessBasic, 303, "", "/dashboard"},
 		{"POST", "/send_key", "VIN=", accessBasic, 303, "", "/dashboard"},
 		{"GET", "/static/css/style.css", "", accessOpen, 200, "body{}", ""},
@@ -97,7 +101,7 @@ func frozenRoutes() []routeCase {
 	}
 }
 
-func serve(router http.Handler, tc routeCase, authorization string) *httptest.ResponseRecorder {
+func serveCase(router http.Handler, tc routeCase, authorization string) *httptest.ResponseRecorder {
 	var body io.Reader
 	if tc.form != "" {
 		body = strings.NewReader(tc.form)
@@ -159,9 +163,9 @@ func TestRoutesWithoutTokenAnswerAsBefore(t *testing.T) { // AC1, AC8
 					useToken(t, "")
 				}
 				router := newServedRouter()
-				assertAnswer(t, tc, serve(router, tc, ""))
+				assertAnswer(t, tc, serveCase(router, tc, ""))
 				// Credentials are ignored without token.
-				assertAnswer(t, tc, serve(router, tc, "Bearer "+testToken))
+				assertAnswer(t, tc, serveCase(router, tc, "Bearer "+testToken))
 			})
 		}
 	}
@@ -173,9 +177,9 @@ func TestRoutesWithTokenAndCredentialsAnswerAsBefore(t *testing.T) { // AC2, AC3
 			isolate(t)
 			useToken(t, testToken)
 			router := newServedRouter()
-			assertAnswer(t, tc, serve(router, tc, credentials(tc.class)))
+			assertAnswer(t, tc, serveCase(router, tc, credentials(tc.class)))
 			if tc.class == accessBearer {
-				assertAnswer(t, tc, serve(router, tc, "bearer   "+testToken))
+				assertAnswer(t, tc, serveCase(router, tc, "bearer   "+testToken))
 			}
 		})
 	}
@@ -202,7 +206,7 @@ func TestRoutesWithTokenRefuseMissingOrWrongCredentials(t *testing.T) { // AC2, 
 			t.Run(tc.method+" "+tc.target+" "+name, func(t *testing.T) {
 				isolate(t)
 				useToken(t, testToken)
-				rec := serve(newServedRouter(), tc, authorization)
+				rec := serveCase(newServedRouter(), tc, authorization)
 				if tc.class == accessOpen {
 					assertAnswer(t, tc, rec)
 					return
@@ -311,10 +315,10 @@ func TestTokenNeverLogged(t *testing.T) { // AC7
 	router := newServedRouter()
 	for _, tc := range frozenRoutes() {
 		for _, authorization := range []string{"", credentials(tc.class), "Bearer " + wrongSame, basic(testToken, wrongSame)} {
-			serve(router, tc, authorization)
+			serveCase(router, tc, authorization)
 		}
 	}
-	rec := serve(router, routeCase{method: "GET", target: "/api/logs?limit=10000"}, basic("u", testToken))
+	rec := serveCase(router, routeCase{method: "GET", target: "/api/logs?limit=10000"}, basic("u", testToken))
 	if rec.Code != 200 {
 		t.Fatalf("/api/logs status %d", rec.Code)
 	}
@@ -347,19 +351,19 @@ func TestEveryFleetCommandNeedsToken(t *testing.T) {
 			useToken(t, testToken)
 			router := newServedRouter()
 
-			rec := serve(router, tc, "")
+			rec := serveCase(router, tc, "")
 			if rec.Code != 401 || rec.Body.String() != unauthorized {
 				t.Errorf("without credentials: status %d body %q, want 401 unauthorized", rec.Code, rec.Body.String())
 			}
-			rec = serve(router, tc, "Bearer "+wrongSame)
+			rec = serveCase(router, tc, "Bearer "+wrongSame)
 			if rec.Code != 401 {
 				t.Errorf("wrong token: status %d, want 401", rec.Code)
 			}
-			assertAnswer(t, tc, serve(router, tc, "Bearer "+testToken))
+			assertAnswer(t, tc, serveCase(router, tc, "Bearer "+testToken))
 
 			// No token configured: served as before, no 401.
 			useToken(t, "")
-			assertAnswer(t, tc, serve(newServedRouter(), tc, ""))
+			assertAnswer(t, tc, serveCase(newServedRouter(), tc, ""))
 		})
 	}
 }
@@ -386,7 +390,7 @@ func TestLocationDataNeedsToken(t *testing.T) {
 		"wrong bearer": "Bearer " + wrongSame,
 		"basic":        basic("anyone", testToken),
 	} {
-		rec := serve(router, tc, authorization)
+		rec := serveCase(router, tc, authorization)
 		if rec.Code != http.StatusUnauthorized || rec.Body.String() != unauthorized {
 			t.Errorf("%s: status %d body %q, want 401 unauthorized", name, rec.Code, rec.Body.String())
 		}
@@ -395,9 +399,41 @@ func TestLocationDataNeedsToken(t *testing.T) {
 		}
 	}
 	// A valid token reaches the handler (503 notInitialized: no BLE here), proof the middleware lets it pass.
-	assertAnswer(t, tc, serve(router, tc, "Bearer "+testToken))
+	assertAnswer(t, tc, serveCase(router, tc, "Bearer "+testToken))
 
 	// No token configured: served as before.
 	useToken(t, "")
-	assertAnswer(t, tc, serve(newServedRouter(), tc, ""))
+	assertAnswer(t, tc, serveCase(newServedRouter(), tc, ""))
+}
+
+// fork: D-1024-02. The two routes of the dashboard status (wimaha 2.5.0) are refused without the
+// token and are Basic routes, like /api/logs: the dashboard fetches them with the credentials the
+// browser replays, and a Bearer token does not open them.
+func TestStatusRoutesNeedTokenWhenSet(t *testing.T) {
+	routes := []routeCase{
+		{"GET", "/api/proxy/1/status", "", accessBasic, 200, `{"response":{"result":true,*`, ""},
+		{"POST", "/api/proxy/1/status/refresh", "vin=nope", accessBasic, 503, `{"response":{"result":false,"reason":"A VIN has 17 characters*`, ""},
+	}
+	for _, tc := range routes {
+		t.Run(tc.method+" "+tc.target, func(t *testing.T) {
+			isolate(t)
+			useToken(t, testToken)
+			router := newServedRouter()
+
+			rec := serveCase(router, tc, "")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("without credentials: status %d, want 401", rec.Code)
+			}
+			if got := rec.Header().Get("WWW-Authenticate"); got != `Basic realm="TeslaBleHttpProxy", charset="UTF-8"` {
+				t.Errorf("WWW-Authenticate %q, want the Basic challenge", got)
+			}
+			if rec := serveCase(router, tc, "Bearer "+testToken); rec.Code != http.StatusUnauthorized {
+				t.Errorf("Bearer token: status %d, want 401", rec.Code)
+			}
+			if rec := serveCase(router, tc, basic("anyone", wrongSame)); rec.Code != http.StatusUnauthorized {
+				t.Errorf("wrong password: status %d, want 401", rec.Code)
+			}
+			assertAnswer(t, tc, serveCase(router, tc, basic("anyone", testToken)))
+		})
+	}
 }

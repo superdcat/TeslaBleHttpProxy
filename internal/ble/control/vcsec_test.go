@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/teslamotors/vehicle-command/pkg/connector/ble"
-	"github.com/teslamotors/vehicle-command/pkg/vehicle"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
+	"github.com/wimaha/TeslaBleHttpProxy/internal/ble/fakecar"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/tesla/commands"
 )
 
@@ -41,9 +42,9 @@ func TestVcsecOnlyConnection(t *testing.T) {
 
 func TestPushCommandSetsDomain(t *testing.T) {
 	bc := newTestQueue()
-	_ = bc.PushCommand(context.Background(), commands.BodyControllerStateCommand, testVIN, nil, models.NewApiResponse(context.Background()), false)
-	_ = bc.PushCommand(context.Background(), commands.ConnectionStatusCommand, testVIN, nil, models.NewApiResponse(context.Background()), false)
-	_ = bc.PushCommand(context.Background(), "door_lock", testVIN, nil, nil, true)
+	_ = bc.PushCommand(commands.BodyControllerStateCommand, testVIN, nil, models.NewApiResponse(context.Background()), false)
+	_ = bc.PushCommand(commands.ConnectionStatusCommand, testVIN, nil, models.NewApiResponse(context.Background()), false)
+	_ = bc.PushCommand("door_lock", testVIN, nil, nil, true)
 	if got := (<-bc.commandStack).Domain; got != commands.Domain.VCSEC {
 		t.Errorf("body controller state domain = %q, want vcsec", got)
 	}
@@ -61,9 +62,9 @@ func recordConnections(t *testing.T) *[]commands.Command {
 	previous := tryConnectToVehicle
 	t.Cleanup(func() { tryConnectToVehicle = previous })
 	attempts := &[]commands.Command{}
-	tryConnectToVehicle = func(_ *BleControl, _ context.Context, command *commands.Command) (*ble.Connection, *vehicle.Vehicle, bool, error) {
+	tryConnectToVehicle = func(_ *BleControl, _ context.Context, command *commands.Command) (Car, bool, error) {
 		*attempts = append(*attempts, *command)
-		return nil, nil, true, errors.New(notInRange)
+		return nil, true, errors.New(notInRange)
 	}
 	return attempts
 }
@@ -73,7 +74,7 @@ func TestBodyControllerStateConnectsOnceInVcsecDomain(t *testing.T) {
 	attempts := recordConnections(t)
 	bc := newTestQueue()
 	response := models.NewApiResponse(context.Background())
-	_ = bc.PushCommand(context.Background(), commands.BodyControllerStateCommand, testVIN, nil, response, false)
+	_ = bc.PushCommand(commands.BodyControllerStateCommand, testVIN, nil, response, false)
 
 	begin := time.Now()
 	if retry := bc.serveNextCommand(nil); retry != nil {
@@ -97,7 +98,7 @@ func TestBodyControllerStateOfOtherVinReconnectsVcsecOnly(t *testing.T) {
 	attempts := recordConnections(t)
 	bc := newTestQueue()
 	response := models.NewApiResponse(context.Background())
-	_ = bc.PushCommand(context.Background(), commands.BodyControllerStateCommand, otherVIN, nil, response, false)
+	_ = bc.PushCommand(commands.BodyControllerStateCommand, otherVIN, nil, response, false)
 
 	first := &commands.Command{Command: "flash_lights", Vin: testVIN, Response: models.NewApiResponse(context.Background())}
 	retry := bc.operateConnection(nil, first)
@@ -115,7 +116,7 @@ func TestBodyControllerStateOfOtherVinReconnectsVcsecOnly(t *testing.T) {
 func TestVcsecOnlyConnectionIsClosedAfterTheRead(t *testing.T) {
 	fake := useFakeVehicle(t)
 	bc := newTestQueue()
-	_ = bc.PushCommand(context.Background(), "charge_start", testVIN, nil, nil, true)
+	_ = bc.PushCommand("charge_start", testVIN, nil, nil, true)
 	first := &commands.Command{Command: commands.BodyControllerStateCommand, Domain: commands.Domain.VCSEC, Vin: testVIN,
 		Response: models.NewApiResponse(context.Background())}
 
@@ -135,7 +136,7 @@ func TestBodyControllerStateWaitsForCommandInProgress(t *testing.T) {
 	inFlight, maxInFlight := 0, 0
 	started, release := make(chan struct{}), make(chan struct{})
 	var readDomain commands.DomainType
-	sendCommand = func(command *commands.Command, _ context.Context, _ *vehicle.Vehicle) (bool, error) {
+	sendCommand = func(command *commands.Command, _ context.Context, _ commands.Vehicle) (bool, error) {
 		mu.Lock()
 		order = append(order, command.Command)
 		inFlight++
@@ -162,7 +163,7 @@ func TestBodyControllerStateWaitsForCommandInProgress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	read := models.NewApiResponse(ctx)
-	if err := bc.PushCommand(ctx, commands.BodyControllerStateCommand, testVIN, nil, read, false); err != nil {
+	if err := bc.PushCommand(commands.BodyControllerStateCommand, testVIN, nil, read, false); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -183,7 +184,7 @@ func TestBodyControllerStateWaitsForCommandInProgress(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the read is not served after the command")
 	}
-	_ = bc.PushCommand(context.Background(), "flash_lights", otherVIN, nil, nil, true) // ends the connection
+	_ = bc.PushCommand("flash_lights", otherVIN, nil, nil, true) // ends the connection
 	<-done
 
 	mu.Lock()
@@ -204,7 +205,7 @@ func TestBodyControllerStateExpiredInQueueIsSkipped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
 	defer cancel()
 	read := models.NewApiResponse(ctx)
-	if err := bc.PushCommand(ctx, commands.BodyControllerStateCommand, testVIN, nil, read, false); err != nil {
+	if err := bc.PushCommand(commands.BodyControllerStateCommand, testVIN, nil, read, false); err != nil {
 		t.Fatal(err)
 	}
 	<-ctx.Done()
@@ -219,5 +220,36 @@ func TestBodyControllerStateExpiredInQueueIsSkipped(t *testing.T) {
 	lines := logsSince(mark, abandonedMessage)
 	if len(lines) != 1 || lines[0].Fields["Stage"] != stageQueue || lines[0].Fields["Reason"] != context.DeadlineExceeded.Error() {
 		t.Errorf("abandoned log lines = %v, want one at stage %q for the deadline", lines, stageQueue)
+	}
+}
+
+// D-1024-03: a body-controller-state read makes a single connection attempt, so a vehicle out of
+// range is reported as such within the 15 s of the route, not as a deadline after three attempts.
+func TestVCSECOnlyOutOfRangeIsNotInRange(t *testing.T) {
+	var dials atomic.Int32
+	bc := New(fakecar.PrivateKey(), func(context.Context, string) (Car, bool, error) {
+		dials.Add(1)
+		return nil, true, errors.New("Vehicle is not in range: ble: failed to scan for " + testVIN)
+	})
+	bc.Timing = Timing{LoopDelay: time.Millisecond, RetryDelay: time.Millisecond, ConnectionTimeout: time.Second}
+	response := models.NewApiResponse(context.Background())
+	if err := bc.PushCommand(commands.BodyControllerStateCommand, testVIN, nil, response, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if retry := bc.serveNextCommand(nil); retry != nil {
+		t.Errorf("serveNextCommand handed back %+v, want nil", retry)
+	}
+
+	if n := dials.Load(); n != 1 {
+		t.Errorf("Dial called %d times, want 1", n)
+	}
+	select {
+	case <-response.Done():
+	default:
+		t.Fatal("the waiting handler is not released")
+	}
+	if response.Result || !strings.Contains(response.Error, "is not in range") {
+		t.Errorf("response = (Result %t, Error %q), want a failure containing \"is not in range\"", response.Result, response.Error)
 	}
 }

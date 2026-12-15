@@ -96,7 +96,7 @@ func TestVehicleDataEndpointNamesFloor(t *testing.T) {
 	}
 }
 
-func TestVehicleDataJSON(t *testing.T) {
+func TestVehicleDataJSONEndpoints(t *testing.T) {
 	vd := &carserver.VehicleData{}
 	var categories []vehicle.StateCategory
 	read := func(_ context.Context, c vehicle.StateCategory) (*carserver.VehicleData, error) {

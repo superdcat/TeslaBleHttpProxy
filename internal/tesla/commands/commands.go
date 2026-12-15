@@ -9,7 +9,6 @@ import (
 	"github.com/teslamotors/vehicle-command/pkg/protocol"
 	"github.com/teslamotors/vehicle-command/pkg/protocol/protobuf/keys"
 	"github.com/teslamotors/vehicle-command/pkg/protocol/protobuf/vcsec"
-	"github.com/teslamotors/vehicle-command/pkg/vehicle"
 	"github.com/wimaha/TeslaBleHttpProxy/config"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/logging"
@@ -25,7 +24,9 @@ func BodyControllerStateJSON(vs *vcsec.VehicleStatus) (json.RawMessage, error) {
 	return json.Marshal(models.VehicleStatusFromBle(vs))
 }
 
-func (command *Command) Send(ctx context.Context, car *vehicle.Vehicle) (shouldRetry bool, err error) {
+// Send runs the command on a connected vehicle. shouldRetry tells whether a failure is worth a
+// retry on the same or a new connection; a non-retried failure is reported to the caller.
+func (command *Command) Send(ctx context.Context, car Vehicle) (shouldRetry bool, err error) {
 	if handler, ok := fleetVehicleCommands[command.Command]; ok {
 		return handler.run(ctx, car, command.Body)
 	}

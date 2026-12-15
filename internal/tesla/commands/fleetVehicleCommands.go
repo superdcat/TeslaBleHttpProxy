@@ -742,9 +742,11 @@ func FleetCommandNames() []string {
 	return names
 }
 
-// ValidateCommandBody checks the body of a registry command before it is queued.
-// Commands without body and commands outside the registry always pass.
-func ValidateCommandBody(name string, body map[string]interface{}) error {
+// ValidateBody checks the body of a registry command before it is queued (UC1003; named
+// ValidateCommandBody before the merge of wimaha 2.5.0, which calls its own check ValidateBody).
+// Commands without body and commands outside the registry always pass. The error is an
+// *InvalidInputError.
+func ValidateBody(name string, body map[string]interface{}) error {
 	handler, ok := fleetVehicleCommands[name]
 	if !ok || handler.validate == nil {
 		return nil
@@ -779,14 +781,17 @@ func (handler commandHandler) run(ctx context.Context, car vehicleCommander, bod
 			err = handler.checkError(err)
 		}
 		if err != nil {
-			return handler.notRetried == nil || !handler.notRetried(args), err
+			if handler.notRetried != nil && handler.notRetried(args) {
+				return false, &NotRetriedError{msg: err.Error(), cause: err}
+			}
+			return true, err
 		}
 	}
 	return false, nil
 }
 
 func invalidBodyf(format string, a ...interface{}) error {
-	return fmt.Errorf("%w: %s", ErrInvalidBody, fmt.Sprintf(format, a...))
+	return invalidInput("%s: %s", ErrInvalidBody.Error(), fmt.Sprintf(format, a...))
 }
 
 // int32Arg reads the required integer key with the tolerance of wimaha 2.3.0: a JSON number

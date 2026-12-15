@@ -101,6 +101,8 @@ type Config struct {
 	BTAdapter              string // Bluetooth adapter (btAdapter, UC1021), e.g. hci1; empty: default adapter. Validated by control.SetupAdapter.
 	ConnectionTimeout      int    // Seconds the BLE connection stays open (connectionTimeout, UC1021); 29 by default.
 	ReleaseAdapterWhenIdle bool   // Give the adapter back to BlueZ while the queue is idle (releaseAdapterWhenIdle, UC1021).
+
+	TrustedOrigins []string // Origins (scheme://host[:port]) allowed to send state-changing requests from a browser, e.g. a reverse proxy that rewrites the Host header (trustedOrigins, wimaha 2.5.0).
 }
 
 var AppConfig *Config
@@ -204,6 +206,16 @@ func LoadConfig() *Config {
 		logging.Info("Env:", "releaseAdapterWhenIdle", releaseAdapterWhenIdle)
 	}
 
+	var trustedOrigins []string
+	for _, origin := range strings.Split(os.Getenv("trustedOrigins"), ",") {
+		if origin = strings.TrimSpace(origin); origin != "" {
+			trustedOrigins = append(trustedOrigins, origin)
+		}
+	}
+	if len(trustedOrigins) > 0 {
+		logging.Info("Env:", "trustedOrigins", trustedOrigins)
+	}
+
 	return &Config{
 		LogLevel:             envLogLevel,
 		HttpListenAddress:    addr,
@@ -211,6 +223,7 @@ func LoadConfig() *Config {
 		ScanTimeout:          scanTimeoutInt,
 		VehicleDataCacheTime: vehicleDataCacheTimeInt,
 		APIToken:             apiToken,
+		TrustedOrigins:       trustedOrigins,
 
 		BTAdapter:              btAdapter,
 		ConnectionTimeout:      connectionTimeout,

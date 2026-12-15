@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/teslamotors/vehicle-command/pkg/vehicle"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/logging"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/tesla/commands"
@@ -19,7 +18,7 @@ func TestVehicleDataResponseNeverLogged(t *testing.T) {
 	const position = `{"location_data":{"timestamp":1,"latitude":43.29651,"longitude":5.37016,"location_name":"Vieux-Port Marseille"}}`
 	forbidden := []string{"43.29651", "5.37016", "Vieux-Port Marseille", "latitude", "longitude"}
 	useFakeVehicle(t)
-	sendCommand = func(command *commands.Command, _ context.Context, _ *vehicle.Vehicle) (bool, error) {
+	sendCommand = func(command *commands.Command, _ context.Context, _ commands.Vehicle) (bool, error) {
 		command.Response.Result = true
 		command.Response.Response = json.RawMessage(position)
 		return false, nil

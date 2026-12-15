@@ -19,13 +19,21 @@ import (
 
 type enqueueFunc = func(ctx context.Context, command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error
 
-// useQueue replaces the BLE queue for one test.
+// useQueue replaces the BLE queue for one test. The stub still receives the context of the
+// request waiting for the command (response.Ctx; Background without response), which wimaha 2.5.0
+// no longer passes to the queue.
 func useQueue(t *testing.T, enqueue enqueueFunc) {
 	t.Helper()
-	previousInstance, previousEnqueue := control.BleControlInstance, enqueueCommand
-	t.Cleanup(func() { control.BleControlInstance, enqueueCommand = previousInstance, previousEnqueue })
-	control.BleControlInstance = &control.BleControl{} // only checked for nil by the handlers
-	enqueueCommand = enqueue
+	previousInstance, previousEnqueue := control.Instance(), enqueueCommand
+	t.Cleanup(func() { control.Replace(previousInstance); enqueueCommand = previousEnqueue })
+	control.Replace(&control.BleControl{}) // only checked for nil by the handlers
+	enqueueCommand = func(_ *control.BleControl, command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error {
+		ctx := context.Background()
+		if response != nil && response.Ctx != nil {
+			ctx = response.Ctx
+		}
+		return enqueue(ctx, command, vin, body, response, autoWakeup)
+	}
 }
 
 // busyQueue accepts commands and never finishes them, like a queue busy with other commands.

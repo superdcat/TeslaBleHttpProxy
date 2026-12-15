@@ -11,6 +11,17 @@ Procédure destinée au mainteneur. Elle décrit ce que déclenchent les workflo
 
 Le tag doit respecter `X.Y.Z-tb.N` (version de base de wimaha, puis numéro de version du fork) et pointer sur un commit déjà présent dans `main`, sinon le workflow s'arrête en erreur.
 
+## Avant de tagger : CHANGELOG, README et docs
+
+Le fichier `CHANGELOG.md` suit la discipline de wimaha : toute modification visible est notée sous `## Unreleased` au fil des commits. Avant de tagger `X.Y.Z-tb.N` :
+
+1. Renommer `## Unreleased` en `## X.Y.Z-tb.N - <date>` et ajouter au-dessus un nouveau `## Unreleased` vide.
+2. Dans le README et `docs/`, remplacer chaque ligne de marqueur `*(unreleased)*` par `*(since X.Y.Z-tb.N)*`.
+3. Mettre à jour la note en tête du README (version en gras et lien `/blob/X.Y.Z-tb.N/README.md`).
+4. Committer, puis tagger.
+
+Le workflow de release exécute `scripts/check-release-docs.sh` sur le tag et s'arrête avant de publier `latest` si une de ces étapes manque.
+
 ## Réglage unique du dépôt (première fois seulement)
 
 Dans GitHub, **Settings > Actions > General > Workflow permissions** : choisir **Read and write permissions**, puis enregistrer. Sans cela, la publication de l'image et la création de la release échouent faute de droits d'écriture.

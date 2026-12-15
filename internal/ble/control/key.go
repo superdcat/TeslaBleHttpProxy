@@ -120,10 +120,47 @@ func RemoveKeyFiles() (error, error) {
 	return err1, err2
 }
 
+// sendKeyWait is how long SendKeysToVehicle waits for the command loop to free the connection.
+var sendKeyWait = 30 * time.Second
+
+// lockBLE takes bleMu, giving up after timeout.
+func lockBLE(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for !bleMu.TryLock() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return true
+}
+
 func SendKeysToVehicle(vin string, role string) error {
-	tempBleControl := &BleControl{
-		privateKey:   nil,
-		commandStack: make(chan commands.Command, 1),
+	tempBleControl := New(nil, nil)
+
+	// Only one connection at a time: ask the command loop to close its connection and wait for
+	// it, but not forever. The 15 s for the request start after that.
+	if bc := Instance(); bc != nil {
+		bc.RequestClose()
+	}
+	if !lockBLE(sendKeyWait) {
+		return fmt.Errorf("Bluetooth is busy with another connection to the vehicle, please try again in a moment")
+	}
+	defer bleMu.Unlock()
+	if bc := Instance(); bc != nil {
+		// Drop a close request the loop did not need, so it does not end its next connection early.
+		select {
+		case <-bc.closeRequest:
+		default:
+		}
+	}
+	if config.AppConfig != nil && config.AppConfig.ReleaseAdapterWhenIdle {
+		// Deferred calls run last-in first-out: this runs after car.Disconnect, before Unlock.
+		defer func() {
+			if err := tempBleControl.releaseAdapter(); err != nil {
+				logging.Warn("Failed to release BLE adapter", "error", err)
+			}
+		}()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -133,14 +170,9 @@ func SendKeysToVehicle(vin string, role string) error {
 		Vin:     vin,
 		Body:    map[string]interface{}{"role": role},
 	}
-	// Not served by the queue: guard the adapter against its release, and give it back after.
-	beginAdapterUse()
-	defer endAdapterUse(true)
-	conn, car, _, err := tempBleControl.TryConnectToVehicle(ctx, cmd)
+	car, _, err := tempBleControl.TryConnectToVehicle(ctx, cmd)
 	if err == nil {
 		//Successful
-		defer conn.Close()
-		defer logging.Debug("close connection (A)")
 		defer car.Disconnect()
 		defer logging.Debug("disconnect vehicle (A)")
 

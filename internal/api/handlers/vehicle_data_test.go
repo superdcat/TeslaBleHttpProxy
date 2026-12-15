@@ -288,9 +288,9 @@ func TestVehicleDataUnsupportedEndpoint(t *testing.T) {
 func TestVehicleDataUnsupportedEndpointWithoutBle(t *testing.T) {
 	useVehicleDataCache(t, 30)
 	queued := vehicleDataQueue(t)
-	previous := control.BleControlInstance
-	t.Cleanup(func() { control.BleControlInstance = previous })
-	control.BleControlInstance = nil
+	previous := control.Instance()
+	t.Cleanup(func() { control.Replace(previous) })
+	control.Replace(nil)
 
 	rec := getVehicleData(t, "?endpoints=x")
 

@@ -606,3 +606,88 @@ func TestPreparePreconditionBody(t *testing.T) {
 		}
 	}
 }
+
+// Bodies as energy-brain builds them (TeslaCommandService.addChargeSchedule), taken from the
+// tests of wimaha 2.5.0 (charge_schedule_test.go): the registry of the fork must keep accepting
+// them, and judges the bad ones with its own, stricter rules (UC1024).
+const (
+	energyBrainBodyEndTime = `{"lat": 50.1,"lon": 14.4,"days_of_week": "FRIDAY","start_enabled": true,"start_time": 600,` +
+		`"end_enabled": true,"end_time": 720,"one_time": false,"enabled": true}`
+	energyBrainBodyNoEnd = `{"lat": 50.1,"lon": 14.4,"days_of_week": "Monday,Tuesday","start_enabled": true,"start_time": 0,` +
+		`"end_enabled": false,"one_time": false,"enabled": false}`
+	energyBrainBodyUpdate = `{"lat": 50.1,"lon": 14.4,"id": 3,"days_of_week": "All","start_enabled": true,"start_time": 1439,` +
+		`"end_enabled": false,"one_time": false,"enabled": true}`
+)
+
+func TestChargeScheduleBodiesFromEnergyBrain(t *testing.T) {
+	valid := []struct{ name, body, call string }{
+		{"with end time", energyBrainBodyEndTime,
+			`AddChargeSchedule(id=1767225600,days=0100000,start=true/600,end=true/720,one_time=false,enabled=true,lat=50.1,lon=14.4,name="")`},
+		{"no end time, midnight start", energyBrainBodyNoEnd,
+			`AddChargeSchedule(id=1767225600,days=0000110,start=true/0,end=false/0,one_time=false,enabled=false,lat=50.1,lon=14.4,name="")`},
+		{"update by id", energyBrainBodyUpdate,
+			`AddChargeSchedule(id=3,days=1111111,start=true/1439,end=false/0,one_time=false,enabled=true,lat=50.1,lon=14.4,name="")`},
+	}
+	for _, tt := range valid {
+		t.Run(tt.name, func(t *testing.T) {
+			freezeScheduleIDs(t, frozenScheduleUnix)
+			body := decodeBody(t, tt.body)
+			if err := ValidateBody("add_charge_schedule", body); err != nil {
+				t.Fatalf("ValidateBody error = %v, want nil", err)
+			}
+			car := &fakeCar{}
+			retry, err := fleetVehicleCommands["add_charge_schedule"].run(context.Background(), car, PrepareCommandBody("add_charge_schedule", body))
+			if err != nil || retry || !slices.Equal(car.calls, []string{tt.call}) {
+				t.Errorf("run = (%t, %v), calls %v; want (false, nil), [%s]", retry, err, car.calls, tt.call)
+			}
+		})
+	}
+
+	// Each case fails for its own field only: it is laid over a valid body.
+	invalid := []struct{ name, override, reason string }{
+		{"typo in day name", `{"days_of_week": "Mondey"}`, "days_of_week contains an unknown day name"},
+		{"empty days text", `{"days_of_week": ""}`, "days_of_week contains an unknown day name"},
+		{"days list not a list", `{"days_of_week": ["Monday"]}`, "days_of_week must be a string or a number"},
+		{"bitmask too large", `{"days_of_week": 128}`, "days_of_week must be a bitmask between 1 and 127"},
+		{"negative bitmask", `{"days_of_week": -1}`, "days_of_week must be a bitmask between 1 and 127"},
+		{"fractional bitmask", `{"days_of_week": 1.5}`, "days_of_week must be a bitmask between 1 and 127"},
+		{"end missing", `{"end_enabled": true}`, "end_time missing"},
+		{"start after midnight", `{"start_time": 1440}`, "start_time must be an integer between 0 and 1439"},
+		{"negative end", `{"end_enabled": true, "end_time": -5}`, "end_time must be an integer between 0 and 1439"},
+		{"time as text", `{"start_time": "08:00"}`, "start_time is not a valid integer"},
+		{"enabled as text", `{"enabled": "yes"}`, "enabled is not a valid boolean"},
+		{"negative id", `{"id": -1}`, "id must be a non-negative integer"},
+		{"latitude out of range", `{"lat": 91}`, "lat must be between -90 and 90 degrees"},
+		{"lat missing", `{"lat": null}`, "lat missing"},
+		{"lon missing", `{"lon": null}`, "lon missing"},
+		{"days missing", `{"days_of_week": null}`, "days_of_week missing"},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			body := decodeBody(t, `{"lat": 50.1, "lon": 14.4, "days_of_week": "All", "enabled": true, "start_enabled": true, "start_time": 600}`)
+			for k, v := range decodeBody(t, tt.override) {
+				body[k] = v
+			}
+			err := ValidateBody("add_charge_schedule", body)
+			if err == nil || err.Error() != "invalid request body: "+tt.reason || !errors.Is(err, ErrInvalidBody) {
+				t.Errorf("ValidateBody error = %v, want %q", err, "invalid request body: "+tt.reason)
+			}
+			var bad *InvalidInputError
+			if !errors.As(err, &bad) {
+				t.Errorf("error %v is not an InvalidInputError, so the API would report success", err)
+			}
+		})
+	}
+
+	// fork: wimaha 2.5.0 refuses an id or a longitude given as text; the registry keeps the
+	// leniency of 2.3.0 for numeric strings (UC1003), so these two are accepted.
+	for _, raw := range []string{`{"id": "3"}`, `{"lon": "14.4"}`} {
+		body := decodeBody(t, `{"lat": 50.1, "lon": 14.4, "days_of_week": "All", "enabled": true, "start_enabled": true, "start_time": 600}`)
+		for k, v := range decodeBody(t, raw) {
+			body[k] = v
+		}
+		if err := ValidateBody("add_charge_schedule", body); err != nil {
+			t.Errorf("ValidateBody(%s) error = %v, want nil (numeric strings are accepted)", raw, err)
+		}
+	}
+}

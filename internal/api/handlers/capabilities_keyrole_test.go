@@ -16,9 +16,9 @@ func TestCapabilitiesKeyRoleFollowsActiveKey(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 
-	previous := control.BleControlInstance
-	t.Cleanup(func() { control.BleControlInstance = previous })
-	control.BleControlInstance = nil // key_role must not depend on the BLE state
+	previous := control.Instance()
+	t.Cleanup(func() { control.Replace(previous) })
+	control.Replace(nil) // key_role must not depend on the BLE state
 
 	check := func(step, want string) {
 		t.Helper()

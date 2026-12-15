@@ -133,7 +133,7 @@ func TestBodyControllerStateMatches230Fixtures(t *testing.T) {
 				return nil
 			})
 			if tt.noKey {
-				control.BleControlInstance = nil
+				control.Replace(nil)
 			}
 
 			begin := time.Now()

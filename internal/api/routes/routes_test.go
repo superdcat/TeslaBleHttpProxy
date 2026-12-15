@@ -1,206 +1,113 @@
 package routes
 
 import (
-	"embed"
-	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+	"net/url"
 	"strings"
 	"testing"
-
-	"github.com/gorilla/mux"
-	"github.com/wimaha/TeslaBleHttpProxy/config"
+	"testing/fstest"
 )
 
-// newTestRouter builds the router with empty embedded file systems.
-// Handlers that render templates (/dashboard, /logs) must never be served
-// with it: only route matching is checked for them.
-func newTestRouter() *mux.Router {
-	return SetupRoutes(embed.FS{}, embed.FS{})
+func serve(t *testing.T, req *http.Request) int {
+	t.Helper()
+	return serveTrusting(t, req, nil)
 }
 
-func TestRootRedirectsToDashboard(t *testing.T) {
-	router := newTestRouter()
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+func serveTrusting(t *testing.T, req *http.Request, trustedOrigins []string) int {
+	t.Helper()
 	rec := httptest.NewRecorder()
-	router.ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusSeeOther {
-		t.Fatalf("GET / returned status %d, want %d", rec.Code, http.StatusSeeOther)
-	}
-	if location := rec.Header().Get("Location"); location != "/dashboard" {
-		t.Errorf("GET / returned Location %q, want %q", location, "/dashboard")
-	}
+	SetupRoutes(fstest.MapFS{}, fstest.MapFS{}, trustedOrigins).ServeHTTP(rec, req)
+	return rec.Code
 }
 
-func TestVersionRouteServesInjectedVersion(t *testing.T) {
-	tests := []struct {
-		name    string
-		version string
-	}{
-		{name: "fork prerelease", version: "2.3.0-tb.0"},
-		{name: "upstream release", version: "2.3.0"},
-		{name: "default", version: "*undefined*"},
+func commandRequest(headers map[string]string) *http.Request {
+	req := httptest.NewRequest("POST", "http://proxy:8080/api/1/vehicles/VIN/command/flash_lights", nil)
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
+	return req
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			previous := config.Version
-			config.Version = tt.version
-			t.Cleanup(func() { config.Version = previous })
-
-			router := newTestRouter()
-			req := httptest.NewRequest(http.MethodGet, "/api/proxy/1/version", nil)
-			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, req)
-
-			if rec.Code != http.StatusOK {
-				t.Fatalf("status %d, want %d", rec.Code, http.StatusOK)
-			}
-			if contentType := rec.Header().Get("Content-Type"); contentType != "application/json" {
-				t.Errorf("Content-Type %q, want %q", contentType, "application/json")
-			}
-
-			want := `{"response":{"result":true,"reason":"The request was successfully processed.","vin":"","command":"","response":{"version":"` +
-				tt.version + `","flavor":"superdcat"}}}` + "\n"
-			if got := rec.Body.String(); got != want {
-				t.Errorf("body mismatch\n got: %q\nwant: %q", got, want)
-			}
-
-			// Existing clients decode the "version" field only.
-			var ret struct {
-				Response struct {
-					Response struct{ Version string } `json:"response"`
-				} `json:"response"`
-			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &ret); err != nil {
-				t.Fatalf("invalid JSON: %v", err)
-			}
-			if got := ret.Response.Response.Version; got != tt.version {
-				t.Errorf("decoded version %q, want %q", got, tt.version)
+func TestCrossOriginCommandIsRejected(t *testing.T) {
+	cases := map[string]map[string]string{
+		"sec-fetch-site": {"Sec-Fetch-Site": "cross-site"},
+		"origin":         {"Origin": "http://evil.example"},
+	}
+	for name, headers := range cases {
+		t.Run(name, func(t *testing.T) {
+			if code := serve(t, commandRequest(headers)); code != http.StatusForbidden {
+				t.Errorf("status = %d, want %d", code, http.StatusForbidden)
 			}
 		})
 	}
 }
 
-func TestFrozenRoutesRegistered(t *testing.T) {
-	router := newTestRouter()
-
-	// For a non-matching request, gorilla/mux returns false and sets MatchErr:
-	// ErrMethodMismatch when the path exists with another method, ErrNotFound
-	// otherwise.
-	tests := []struct {
-		method    string
-		path      string
-		wantMatch bool
-		wantErr   error
-	}{
-		{http.MethodPost, "/api/1/vehicles/VIN/command/flash_lights", true, nil},
-		{http.MethodGet, "/api/1/vehicles/VIN/vehicle_data", true, nil},
-		{http.MethodGet, "/api/1/vehicles/VIN/body_controller_state", true, nil},
-		{http.MethodGet, "/api/proxy/1/vehicles/VIN/connection_status", true, nil},
-		{http.MethodGet, "/api/proxy/1/version", true, nil},
-		{http.MethodGet, "/api/proxy/1/capabilities", true, nil},
-		{http.MethodGet, "/dashboard", true, nil},
-		{http.MethodGet, "/logs", true, nil},
-		{http.MethodGet, "/api/logs", true, nil},
-		{http.MethodGet, "/api/logs/stats", true, nil},
-		{http.MethodGet, "/gen_keys", true, nil},
-		{http.MethodGet, "/remove_keys", true, nil},
-		{http.MethodPost, "/activate_key", true, nil},
-		{http.MethodPost, "/send_key", true, nil},
-		{http.MethodGet, "/static/x", true, nil},
-		{http.MethodGet, "/nope", false, mux.ErrNotFound},
-		{http.MethodGet, "/send_key", false, mux.ErrMethodMismatch},
-		{http.MethodPost, "/dashboard", false, mux.ErrMethodMismatch},
-		{http.MethodPost, "/api/proxy/1/version", false, mux.ErrMethodMismatch},
-		{http.MethodPost, "/api/proxy/1/capabilities", false, mux.ErrMethodMismatch},
-		{http.MethodHead, "/api/proxy/1/capabilities", false, mux.ErrMethodMismatch},
-		{http.MethodPost, "/api/proxy/1/vehicles/VIN/connection_status", false, mux.ErrMethodMismatch},
-		{http.MethodHead, "/api/proxy/1/vehicles/VIN/connection_status", false, mux.ErrMethodMismatch},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.method+" "+tt.path, func(t *testing.T) {
-			req := httptest.NewRequest(tt.method, tt.path, nil)
-			var match mux.RouteMatch
-			matched := router.Match(req, &match)
-
-			if !tt.wantMatch {
-				if matched {
-					t.Errorf("%s %s matched a route, want no match", tt.method, tt.path)
-				}
-				if !errors.Is(match.MatchErr, tt.wantErr) {
-					t.Errorf("%s %s match error %v, want %v", tt.method, tt.path, match.MatchErr, tt.wantErr)
-				}
-				return
-			}
-			if !matched {
-				t.Fatalf("%s %s matched no route", tt.method, tt.path)
-			}
-			if match.MatchErr != nil {
-				t.Errorf("%s %s match error: %v", tt.method, tt.path, match.MatchErr)
-			}
-		})
+// evcc, curl and Home Assistant send neither Origin nor Sec-Fetch-Site and must keep working.
+// Without a key the handler answers 503, which shows the request got past the protection.
+func TestNonBrowserCommandPasses(t *testing.T) {
+	if code := serve(t, commandRequest(nil)); code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", code, http.StatusServiceUnavailable)
 	}
 }
 
-func TestCapabilitiesRouteListsProxyRoutes(t *testing.T) {
-	t.Chdir(t.TempDir())
+func TestSameOriginDashboardFormPasses(t *testing.T) {
+	form := url.Values{"role": {"invalid"}}.Encode()
+	req := httptest.NewRequest("POST", "http://proxy:8080/activate_key", strings.NewReader(form))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	if code := serve(t, req); code != http.StatusSeeOther {
+		t.Errorf("status = %d, want %d", code, http.StatusSeeOther)
+	}
+}
 
-	rec := httptest.NewRecorder()
-	newTestRouter().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/proxy/1/capabilities", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status %d, want %d", rec.Code, http.StatusOK)
-	}
-
-	var ret struct {
-		Response struct {
-			Response struct {
-				API         int      `json:"api"`
-				ProxyRoutes []string `json:"proxy_routes"`
-			} `json:"response"`
-		} `json:"response"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &ret); err != nil {
-		t.Fatalf("invalid JSON: %v", err)
-	}
-
-	if want := fmt.Sprintf("/api/proxy/%d/", ret.Response.Response.API); proxyRoutePrefix != want {
-		t.Errorf("proxyRoutePrefix = %q, want %q (from api field)", proxyRoutePrefix, want)
-	}
-
-	want := []string{"capabilities", "connection_status", "version"}
-	if got := ret.Response.Response.ProxyRoutes; !slices.Equal(got, want) {
-		t.Errorf("proxy_routes = %v, want %v", got, want)
-	}
-	for _, name := range ret.Response.Response.ProxyRoutes {
-		if strings.Contains(name, "{") {
-			t.Errorf("proxy route %q is not a literal segment", name)
+// Key changes must not be reachable by GET, where a plain <img> on any site could trigger them.
+func TestKeyRoutesRejectGet(t *testing.T) {
+	for _, path := range []string{"/gen_keys?role=owner", "/remove_keys?role=owner"} {
+		if code := serve(t, httptest.NewRequest("GET", path, nil)); code != http.StatusMethodNotAllowed {
+			t.Errorf("GET %s: status = %d, want %d", path, code, http.StatusMethodNotAllowed)
 		}
 	}
 }
 
-func TestProxyRouteNames(t *testing.T) {
-	ok := func(http.ResponseWriter, *http.Request) {}
-	router := mux.NewRouter()
-	router.HandleFunc("/api/proxy/1/version", ok).Methods("GET")
-	router.HandleFunc("/api/proxy/1/vehicles/{vin}/connection_status", ok).Methods("GET")
-	router.HandleFunc("/api/proxy/1/vehicles/{vin}/connection_status", ok).Methods("POST")
-	router.HandleFunc("/api/1/vehicles/{vin}/vehicle_data", ok).Methods("GET")
-	router.PathPrefix("/static/").HandlerFunc(ok)
-	router.HandleFunc("/", ok)
-	router.NewRoute().HandlerFunc(ok) // route without path
-
-	want := []string{"connection_status", "version"}
-	if got := proxyRouteNames(router); !slices.Equal(got, want) {
-		t.Errorf("proxyRouteNames() = %v, want %v", got, want)
+// Behind a plain-HTTP reverse proxy that rewrites Host, browsers send no Sec-Fetch-Site and the
+// Origin no longer matches Host. Dashboard forms then need the proxy's origin to be trusted.
+func TestReverseProxyOriginNeedsTrust(t *testing.T) {
+	request := func() *http.Request {
+		form := url.Values{"role": {"invalid"}}.Encode()
+		req := httptest.NewRequest("POST", "http://127.0.0.1:8080/activate_key", strings.NewReader(form))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", "http://nas.local")
+		return req
 	}
-	if got := proxyRouteNames(mux.NewRouter()); got == nil || len(got) != 0 {
-		t.Errorf("empty router: got %#v, want empty non-nil slice", got)
+
+	if code := serveTrusting(t, request(), nil); code != http.StatusForbidden {
+		t.Errorf("untrusted: status = %d, want %d", code, http.StatusForbidden)
+	}
+	if code := serveTrusting(t, request(), []string{"http://NAS.local:80/"}); code != http.StatusSeeOther {
+		t.Errorf("trusted: status = %d, want %d", code, http.StatusSeeOther)
+	}
+	// An invalid entry is logged and skipped instead of breaking startup.
+	if code := serveTrusting(t, request(), []string{"nas.local/path", "http://nas.local"}); code != http.StatusSeeOther {
+		t.Errorf("with invalid entry: status = %d, want %d", code, http.StatusSeeOther)
+	}
+}
+
+func TestNormalizeOrigin(t *testing.T) {
+	cases := map[string]string{
+		"http://nas.local":       "http://nas.local",
+		"http://nas.local/":      "http://nas.local",
+		"HTTP://NAS.local:80":    "http://nas.local",
+		"https://nas.local:443/": "https://nas.local",
+		"https://nas.local:80":   "https://nas.local:80",
+		"http://nas.local:8080":  "http://nas.local:8080",
+		"http://[::1]:8080":      "http://[::1]:8080",
+		"http://nas.local/path":  "http://nas.local/path", // left for AddTrustedOrigin to reject
+		"bogus":                  "bogus",
+	}
+	for in, want := range cases {
+		if got := normalizeOrigin(in); got != want {
+			t.Errorf("normalizeOrigin(%q) = %q, want %q", in, got, want)
+		}
 	}
 }

@@ -17,7 +17,7 @@ import (
 // proxyRouteNames are the proxy-specific routes of /api/proxy/1/. The list is kept by hand;
 // internal/api/routes TestCapabilitiesRouteListsProxyRoutes reads the routes actually registered,
 // so a new route has to be added there and here.
-var proxyRouteNames = []string{"capabilities", "connection_status", "version"}
+var proxyRouteNames = []string{"capabilities", "connection_status", "refresh", "status", "version"}
 
 // documentsName reports whether the markdown src lists name as `name` or as a "- name" bullet.
 // A name that is only a substring of another one does not count.
