@@ -56,13 +56,13 @@ func TestDocsHaveDevelopmentNote(t *testing.T) {
 // Markers must be a line of their own, so the release check finds them and heading anchors
 // (like docs/environment_variables.md#trustedorigins) stay stable across releases.
 func TestReleaseMarkersAreOwnLines(t *testing.T) {
-	marker := regexp.MustCompile(`(?i)\*\((unreleased|since [0-9.]+)\)\*`)
+	marker := regexp.MustCompile(`(?i)\*\((unreleased|since [0-9][0-9.]*(-tb\.[0-9]+)?)\)\*`) // fork: UC1026 — also `since X.Y.Z-tb.N`
 	for _, name := range []string{"README.md", "docs/environment_variables.md", "docs/installation.md"} {
 		for i, line := range strings.Split(readFile(t, name), "\n") {
 			if strings.HasPrefix(line, "> **Note:**") || !marker.MatchString(line) {
 				continue
 			}
-			if trimmed := strings.TrimSpace(line); trimmed != "*(unreleased)*" && !regexp.MustCompile(`^\*\(since [0-9.]+\)\*$`).MatchString(trimmed) {
+			if trimmed := strings.TrimSpace(line); trimmed != "*(unreleased)*" && !regexp.MustCompile(`^\*\(since [0-9][0-9.]*(-tb\.[0-9]+)?\)\*$`).MatchString(trimmed) {
 				t.Errorf("%s:%d: put the marker on a line of its own, below the heading: %q", name, i+1, line)
 			}
 		}

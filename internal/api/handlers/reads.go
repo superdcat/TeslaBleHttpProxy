@@ -10,8 +10,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
+
+	"github.com/wimaha/TeslaBleHttpProxy/internal/logging"
 )
 
 const (
@@ -23,6 +27,10 @@ const (
 	maxPendingReads = 2
 	// queueFullReason is the reason of the BLE queue when it is full (internal/ble/control).
 	queueFullReason = "command queue is full, the vehicle is not reachable at the moment"
+	// readPanicReason is what every client waiting for a read gets when the read panicked (UC1026).
+	readPanicReason = "internal error of the proxy during the read, please retry"
+	// maxLoggedStackBytes bounds the stack of a panic in the log.
+	maxLoggedStackBytes = 2048
 )
 
 // readOutcome is what a shared read gives to every client that waited for it.
@@ -121,8 +129,8 @@ func readShared(ctx context.Context, key string, owner any, budget time.Duration
 	return queuedReads.read(ctx, key, owner, remaining, run)
 }
 
-// fly runs one read. It never reads a variable of the package nor logs: everything it needs
-// was captured before the goroutine started.
+// fly runs one read. It never reads a variable of the package: everything it needs was captured
+// before the goroutine started. It logs only a panic of the read (UC1026).
 func (g *readGroup) fly(ctx context.Context, key string, f *readFlight, run func(context.Context) (readOutcome, <-chan struct{})) {
 	var outcome readOutcome
 	var drained <-chan struct{}
@@ -138,9 +146,13 @@ func (g *readGroup) fly(ctx context.Context, key string, f *readFlight, run func
 	g.mu.Unlock()
 
 	if acquired {
-		outcome, drained = run(ctx)
+		outcome, drained = runRecovered(ctx, key, run) // fork: UC1026
+		if outcome.reason == readPanicReason {
+			// The read is over: nobody must run it again, and the queue skips what it may still hold.
+			f.cancel()
+		}
 	}
-	if !outcome.result && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if !outcome.result && outcome.reason != readPanicReason && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		outcome.expired = true
 	}
 
@@ -162,6 +174,38 @@ func (g *readGroup) fly(ctx context.Context, key string, f *readFlight, run func
 	g.mu.Lock()
 	g.running--
 	g.mu.Unlock()
+}
+
+// runRecovered runs a read and turns a panic of it into the outcome readPanicReason (superdcat
+// fork, UC1026), so that the goroutine of the flight still answers its clients and releases its
+// place: a panic there would stop the whole proxy. The panic is logged at Error level with its
+// type and a bounded value, the stack (bounded too) at Debug level.
+func runRecovered(ctx context.Context, key string, run func(context.Context) (readOutcome, <-chan struct{})) (outcome readOutcome, drained <-chan struct{}) {
+	defer func() {
+		p := recover()
+		if p == nil {
+			return
+		}
+		stack := debug.Stack()
+		if len(stack) > maxLoggedStackBytes {
+			stack = stack[:maxLoggedStackBytes]
+		}
+		logging.Error("Shared read panicked, its clients get an error", "Read", key, "Panic", describePanic(p))
+		logging.Debug("Stack of the panic of a shared read", "Read", key, "Stack", string(stack))
+		outcome, drained = readOutcome{reason: readPanicReason}, nil
+	}()
+	return run(ctx)
+}
+
+// describePanic is the type and the bounded value of a panic. A value whose String or Error
+// method panics itself is not formatted.
+func describePanic(p any) (text string) {
+	defer func() {
+		if recover() != nil {
+			text = fmt.Sprintf("%T (value cannot be formatted)", p)
+		}
+	}()
+	return fmt.Sprintf("%T: %s", p, boundRunes(fmt.Sprint(p), maxLoggedURLRunes))
 }
 
 // leave records that a client stopped waiting; the last one to leave abandons the read in

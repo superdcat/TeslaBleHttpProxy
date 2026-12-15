@@ -17,3 +17,11 @@ func WaitNoReadInFlight(timeout time.Duration) bool {
 	}
 	return true
 }
+
+// SetRefreshStatusTimeout shortens the wait of RefreshStatus (UC1026) and returns the function
+// that restores it.
+func SetRefreshStatusTimeout(d time.Duration) (restore func()) {
+	previous := refreshStatusTimeout
+	refreshStatusTimeout = d
+	return func() { refreshStatusTimeout = previous }
+}

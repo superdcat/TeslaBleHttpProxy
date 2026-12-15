@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"regexp"
@@ -110,6 +111,12 @@ func Status(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// refreshStatusTimeout bounds RefreshStatus (superdcat fork, UC1026): the longest wait the proxy
+// admits for a command with wait=true is 90 s (README, "Request limits"). Past it the refresh
+// answers the error envelope instead of waiting for a vehicle that never answers. A variable so
+// that the tests can shorten it.
+var refreshStatusTimeout = 90 * time.Second
+
 var vinPattern = regexp.MustCompile(`^[A-HJ-NPR-Z0-9]{17}$`)
 
 // RefreshStatus answers POST /api/proxy/1/status/refresh (form fields vin, wakeup). It fetches
@@ -133,5 +140,8 @@ func RefreshStatus(w http.ResponseWriter, r *http.Request) {
 	if bc == nil {
 		return
 	}
-	fetchVehicleData(r.Context(), bc, vin, statusEndpoints, 0, wakeup, &response)
+	// fork: UC1026 — the wait ends at refreshStatusTimeout; the queue then skips the command
+	ctx, cancel := context.WithTimeout(r.Context(), refreshStatusTimeout)
+	defer cancel()
+	fetchVehicleData(ctx, bc, vin, statusEndpoints, 0, wakeup, &response)
 }

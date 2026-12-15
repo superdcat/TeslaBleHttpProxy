@@ -4,8 +4,13 @@ All notable changes are listed here. `Unreleased` is what `main` and the Docker 
 
 ## Unreleased
 
+## 2.5.0-tb.3 - 2026-12-16
+
+`2.5.0-tb.2` was tagged before its release notes were written and was not published: everything below, including what was prepared for it, is first published in `2.5.0-tb.3`.
+
 ### Compatibility note
 
+- A `GET` of `vehicle_data?wakeup=true` that a browser sends from another website is now refused with `403`, like a cross-site `POST` (same answer: `cross-origin request detected ...`), because the request wakes the vehicle. evcc, the Jeedom plugin, curl and Home Assistant send neither `Origin` nor `Sec-Fetch-Site` and are not affected; neither is a page whose origin is listed in `trustedOrigins`. The check **reduces** the risk and does not close it: a browser sends `Sec-Fetch-Site` only to an HTTPS or `localhost` address, and no `Origin` on a `no-cors` request (an image, a navigation). On a proxy reached over plain HTTP on the local network (`http://<IP of the LAN>`), only a CORS `fetch` (which carries `Origin`) is therefore refused, and a web page can still wake the vehicle with a `no-cors` request. DNS rebinding also gets past the protection of the `POST` requests, because `Origin` then equals `Host`. Only an `apiToken` really protects the proxy.
 - With `wait=false`, a `command` for a VIN that is not valid is now refused at once with `503` (`Vehicle is not in range: invalid VIN (...)`). Before, it was answered `200` and failed in the background. The same VIN with `wait=true` was already answered `503` after a scan.
 
 ### Hardening
@@ -14,7 +19,13 @@ All notable changes are listed here. `Unreleased` is what `main` and the Docker 
 - A VIN that is not 17 characters of digits and capital letters (no I, O, Q) is refused before any scan or queue: `503` `Vehicle is not in range: invalid VIN (3 characters instead of 17)` on `body_controller_state`, `vehicle_data` and `command`; a vehicle not seen (`200`, `rssi` `null`) on `connection_status`; a message on the `send_key` form. The VIN is no longer repeated in a `reason` nor written to the logs.
 - Text taken from the URL (command, endpoint) is shortened to 64 characters in a `reason` and in the logs, non-printable characters are replaced by `?`.
 - The body of a `command` is limited to 64 KiB (`invalid request body: larger than 65536 bytes`); a body that could not be read in full is refused (`invalid request body: could not be read`) instead of being executed; every other request body is limited the same way.
-- HTTP server delays: headers within 10 seconds, request within 30 seconds, keep-alive closed after 120 seconds. No limit on the answer, so `wait=true` commands are not cut.
+- HTTP server delays: headers within 10 seconds, request within 30 seconds, keep-alive closed after 120 seconds. No limit on the answer of the vehicle routes, so `wait=true` commands are not cut.
+- The pages (`/`, `/dashboard`, `/logs`, `/api/logs`, `/api/logs/stats`, `/static/`, `/api/proxy/1/version`, `/api/proxy/1/capabilities`, `/api/proxy/1/status`) must be read within 30 seconds: a client that stops reading a large answer is disconnected. The vehicle routes and the forms have no such limit.
+- Request headers are limited to 64 KiB: a larger request is answered `431` before any handler.
+- The dashboard refresh (`/api/proxy/1/status/refresh`) gives up after 90 seconds, the longest wait the proxy admits for a command: it answers `503` `context deadline exceeded`, and the queue skips the read.
+- A request whose body never arrives in full (a `Content-Length` that lies) is closed after the read delay instead of keeping its connection.
+- A form of `/gen_keys` or `/remove_keys` that cannot be read in full (body cut short, a `Content-Length` that lies, a body over 64 KiB, a malformed `Content-Type` or a badly encoded URL) generates or removes no key: the dashboard shows an error. Before, a truncated form fell back on the default role, or on the role of the URL.
+- A panic in the processing of a read shared by the proxy (`body_controller_state`, `connection_status`; not in the Bluetooth loop) is caught and logged: every client waiting for it gets `503` `internal error of the proxy during the read, please retry`, and the proxy keeps serving.
 - The CI runs the tests with the race detector (job `race`).
 
 ## 2.5.0-tb.1 - 2026-12-15

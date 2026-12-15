@@ -49,6 +49,10 @@ func TestNewServerTimeouts(t *testing.T) {
 	if srv.WriteTimeout != 0 {
 		t.Errorf("WriteTimeout = %v: a command with wait=true may answer after 90 s", srv.WriteTimeout)
 	}
+	// fork: UC1026 — 60 KiB, to which net/http adds 4 KiB: 64 KiB of headers at most
+	if srv.MaxHeaderBytes != 60<<10 {
+		t.Errorf("MaxHeaderBytes = %d, want %d", srv.MaxHeaderBytes, 60<<10)
+	}
 }
 
 func TestServerClosesSilentConnection(t *testing.T) {

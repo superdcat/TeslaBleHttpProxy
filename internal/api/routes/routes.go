@@ -18,6 +18,8 @@ import (
 // wraps it from outside, so the two checks stay independent.
 func newRouter(static fs.FS, html fs.FS) *mux.Router {
 	router := mux.NewRouter()
+	// fork: UC1026 — write deadline of the pages; before the token check, so that a refusal has it too
+	router.Use(limitPageWrite(pageWriteTimeout))
 	// Optional API token (apiToken, UC1007): runs for the matched routes only.
 	router.Use(requireAPIToken)
 
@@ -61,7 +63,8 @@ func SetupRoutes(static fs.FS, html fs.FS, trustedOrigins []string) http.Handler
 			logging.Error("Ignoring invalid trusted origin", "origin", origin, "error", err)
 		}
 	}
-	return protection.Handler(newRouter(static, html))
+	// fork: UC1026 — a cross-site request that wakes the vehicle is refused like a cross-site POST
+	return protection.Handler(refuseCrossSiteWakeup(protection, newRouter(static, html)))
 }
 
 // normalizeOrigin turns a configured origin into the form browsers send in the Origin header,

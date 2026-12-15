@@ -1,6 +1,6 @@
 # TeslaBleHttpProxy (superdcat fork)
 
-> **Note:** This README describes the current development state (`main`, Docker `:edge`). For the latest release **2.5.0-tb.1** (Docker `:latest`) see the [README of 2.5.0-tb.1](https://github.com/superdcat/TeslaBleHttpProxy/blob/2.5.0-tb.1/README.md). What changed since then is listed in the [CHANGELOG](CHANGELOG.md). Sections marked *(unreleased)* are only in `:edge`.
+> **Note:** This README describes the current development state (`main`, Docker `:edge`). For the latest release **2.5.0-tb.3** (Docker `:latest`) see the [README of 2.5.0-tb.3](https://github.com/superdcat/TeslaBleHttpProxy/blob/2.5.0-tb.3/README.md). What changed since then is listed in the [CHANGELOG](CHANGELOG.md). Sections marked *(unreleased)* are only in `:edge`.
 
 > **This is a maintained fork** of [wimaha/TeslaBleHttpProxy](https://github.com/wimaha/TeslaBleHttpProxy), with changes
 > ported from [Lenart12/TeslaBleHttpProxy](https://github.com/Lenart12/TeslaBleHttpProxy) (see [NOTICE](NOTICE)).
@@ -358,6 +358,10 @@ The vehicle data is fetched from the vehicle and returned in the response in the
 
 **Wake Up Behavior:** By default, the car is **not** automatically woken up before fetching vehicle data. This allows for efficient data retrieval when the vehicle is already awake. If your vehicle is asleep and you need to wake it up first, you can use the `wakeup=true` parameter. The proxy uses intelligent caching to minimize unnecessary wakeup calls - if the vehicle was confirmed awake within the last 9 minutes, the sleep status check is skipped.
 
+*(since 2.5.0-tb.3)*
+
+`wakeup=true` wakes the vehicle, so a browser request that comes from another website is refused with `403`, like a cross-site `POST` (see [Dashboard buttons return 403 Forbidden](#dashboard-buttons-return-403-forbidden)). evcc, the Jeedom plugin, curl and Home Assistant are not affected, and neither is a page whose origin is in [`trustedOrigins`](docs/environment_variables.md#trustedorigins). This **reduces** the risk and does not close it: a browser sends `Sec-Fetch-Site` only to an HTTPS or `localhost` address, and no `Origin` on a `no-cors` request (an image, a navigation), so on a proxy reached over plain HTTP on your network such a request can still wake the vehicle. DNS rebinding also gets past the protection of the `POST` requests (`Origin` then equals `Host`). Only an [`apiToken`](#authentication-optional-superdcat-fork) really protects it.
+
 #### Example Request
 
 *(All requests with method GET.)*
@@ -425,7 +429,7 @@ The body controller state is fetched from the vehicle and returnes the state of 
 
 The request goes through the same queue as commands, so there is only ever one Bluetooth connection to the vehicle. If a connection is already open, it is answered on it right away. If the proxy is busy with another command (for example retrying while the vehicle is out of range), the request waits for at most 15 seconds and then answers with an error.
 
-*(unreleased)*
+*(since 2.5.0-tb.3)*
 
 In this fork, requests for the same VIN made while a read is in progress **share its answer** instead of queuing again: twenty clients polling at once cause one read of the vehicle, and all get the same answer (a client that arrives when the 15 seconds of that read are nearly spent gets its own read). At most one read is in the BLE queue at a time (all VINs together), so a command waits behind one read at most (a read of a vehicle out of range lasts about 6 seconds), and beyond two reads waiting for their turn a new read is refused at once with `503` and `command queue is full, the vehicle is not reachable at the moment`. A read abandoned by every client is not sent. A VIN that is not valid is refused at once (see [Request limits](#request-limits-superdcat-fork)).
 
@@ -471,7 +475,7 @@ The request goes through the BLE command queue and makes **one scan** of the rad
 
 **Vehicle not seen** (`200`, `result` true): `connectable` `false`, `address` and `rssi` `null`, `operated` `false`, and `local_name` is the name expected for the VIN (a VIN that does not exist shows up here). **`rssi: null` is the rule to read a vehicle as out of range.** It takes the whole scan window (up to `scanTimeout`; about 6 seconds in total with the queue loop).
 
-*(unreleased)*
+*(since 2.5.0-tb.3)*
 
 A VIN that cannot belong to a vehicle (not 17 characters of digits and capital letters without I, O and Q) is answered as a vehicle that was not seen **at once, without a scan**.
 
@@ -481,7 +485,7 @@ Differences with Lenart12/TeslaBleHttpProxy: same route and same five fields, bu
 
 **Load and security.** Each scan occupies the queue for about 1 second (queue loop) plus the scan (up to `scanTimeout` when the vehicle is not seen, about 6 seconds in total), during which no command is sent. Without `apiToken`, anyone who can reach the proxy can send many requests. **Set `apiToken`** (a Bearer is then required) and poll sparingly (once per minute is plenty). Probing two VINs alternately closes the open connection each time and forces reconnections for the commands that follow.
 
-*(unreleased)*
+*(since 2.5.0-tb.3)*
 
 Calls for the same VIN that overlap share one scan, at most one scan is in the queue at a time and a third waiting scan is refused at once (see [Request limits](#request-limits-superdcat-fork)): a burst of `body_controller_state` or `connection_status` scans no longer fills the 50 places of the queue (it could in about 5 minutes before; `vehicle_data` and the dashboard refresh are neither shared nor capped), and a command waits behind one scan at most.
 
@@ -521,20 +525,24 @@ The same information as JSON, without contacting the vehicle:
 `http://localhost:8080/api/proxy/1/status`
 
 To fetch current `charge_state` and `climate_state` for the dashboard (bypasses the cache, the result is cached like any `vehicle_data` response):
-`POST http://localhost:8080/api/proxy/1/status/refresh` with form fields `vin` and `wakeup` (`true` wakes the vehicle if it is asleep, default `false`).
+`POST http://localhost:8080/api/proxy/1/status/refresh` with form fields `vin` and `wakeup` (`true` wakes the vehicle if it is asleep, default `false`). Since 2.5.0-tb.3 it gives up after 90 seconds (`503`, `context deadline exceeded`) instead of waiting for ever.
 
-**Login (superdcat fork):** with an [`apiToken`](#authentication-optional-superdcat-fork) set, the dashboard and these two endpoints require HTTP Basic authentication (any user name, the token as password), like `/api/logs`. Without it, like the rest of the API, they have no authentication: anyone who can reach the proxy on your network can see the VIN, battery, charging and climate data, and can wake the vehicle or send commands. Only websites opened in a browser are blocked from doing this (see [Dashboard buttons return 403 Forbidden](#dashboard-buttons-return-403-forbidden)). Run the proxy only in a network you trust, and do not expose its port to the internet; if you need remote access, put it behind a VPN or a reverse proxy with authentication.
+**Login (superdcat fork):** with an [`apiToken`](#authentication-optional-superdcat-fork) set, the dashboard and these two endpoints require HTTP Basic authentication (any user name, the token as password), like `/api/logs`. Without it, like the rest of the API, they have no authentication: anyone who can reach the proxy on your network can see the VIN, battery, charging and climate data, and can wake the vehicle or send commands. Web pages opened in a browser cannot send commands (see [Dashboard buttons return 403 Forbidden](#dashboard-buttons-return-403-forbidden)); a `GET` that wakes the vehicle is only partly blocked (see `wakeup=true`, Wake Up Behavior). Run the proxy only in a network you trust, and do not expose its port to the internet; if you need remote access, put it behind a VPN or a reverse proxy with authentication.
 
 ### Request limits (superdcat fork)
 
-*(unreleased)*
+*(since 2.5.0-tb.3)*
 
-Limits that protect the BLE queue and the proxy from requests that cannot be useful. Routes, verbs, fields and HTTP codes of the API do not change; only requests that were wrong or abusive are answered differently.
+Limits that protect the BLE queue and the proxy from requests that cannot be useful. Routes, verbs, fields and HTTP codes of the API do not change; only requests that were wrong or abusive are answered differently, except the wake-up `GET` sent by a page of another website (see `wakeup=true` under Wake Up Behavior).
 
 - **VIN.** `body_controller_state`, `vehicle_data`, `command` and `connection_status` check the VIN before any scan or queue: 17 characters, digits and capital letters except `I`, `O` and `Q` (the check digit is not verified). The `reason` never repeats the VIN, only what is wrong with it: `Vehicle is not in range: invalid VIN (3 characters instead of 17)` or `Vehicle is not in range: invalid VIN (character 9 is not allowed)`, with `503` (the start of the text is the one of a vehicle out of range, which clients already handle). It applies to a `command` with `wait=false` too, which used to answer `200` and fail in the background. `connection_status` answers a vehicle that was not seen (`200`, `rssi` `null`) without scanning. The dashboard form of `send_key` refuses it with a message; a VIN in lower case is not converted on the API routes (a vehicle is never found under it). Without a key, `BleControl is not initialized. Maybe private.pem is missing.` stays the answer.
 - **Shared reads.** See [Body Controller State](#body-controller-state) and [Connection Status](#connection-status-superdcat-fork): one read for simultaneous requests of the same VIN, one read in the BLE queue at a time, two waiting at most. `vehicle_data` and the dashboard refresh are neither shared nor capped.
 - **Request bodies.** A body is read in full and limited to 65 536 bytes (`64 KiB`; the largest legitimate body is a few hundred bytes). A `command` with a larger body, or whose body was not received in full, is refused with `503` and `invalid request body: larger than 65536 bytes` or `invalid request body: could not be read`, also for a command that takes no body: nothing cut short is executed.
-- **Server delays.** The HTTP headers must arrive within 10 seconds, the whole request within 30 seconds, and a keep-alive connection with no request is closed after 120 seconds. There is no limit on the answer, because a command with `wait=true` may wait up to 90 seconds for the vehicle.
+- **Server delays.** The HTTP headers must arrive within 10 seconds, the whole request within 30 seconds, and a keep-alive connection with no request is closed after 120 seconds. The pages and logs (`/`, `/dashboard`, `/logs`, `/api/logs`, `/api/logs/stats`, `/static/`, `/api/proxy/1/version`, `/api/proxy/1/capabilities`, `/api/proxy/1/status`) must be read within 30 seconds of the start of the answer (an absolute delay, not one of inactivity): a client that stops reading is disconnected. There is no limit on the answer of the vehicle routes and of the forms, because a command with `wait=true` may wait up to 90 seconds for the vehicle.
+- **Headers.** The headers of a request are limited to 64 KiB; beyond, the answer is `431` and no handler runs.
+- **Dashboard refresh.** `POST /api/proxy/1/status/refresh` gives up after 90 seconds, the longest wait the proxy admits for a command: it answers `503` with `context deadline exceeded` and the read is skipped by the queue. `vehicle_data` itself has no deadline of its own. With a `connectionTimeout` above about 35 seconds, a refresh may be cut before the vehicle answers.
+- **Key forms.** `POST /gen_keys` and `POST /remove_keys` read their form in full before doing anything. A form that cannot be read (body cut short, a `Content-Length` larger than what was sent, a body over 64 KiB, a malformed `Content-Type`, a badly encoded URL) changes no key: the dashboard shows `The form could not be read in full: no key was generated` (or `removed`), and the request is retried by the user.
+- **Panic of a shared read.** A panic in the processing of a read shared by `body_controller_state` or `connection_status` (not in the Bluetooth loop) is caught and logged; every client waiting for it gets `503` with `internal error of the proxy during the read, please retry`, and the next request is served normally.
 - **Logs.** Text taken from the URL (command, endpoint) is shortened to 64 characters in a `reason` and non-printable characters are replaced by `?`; a VIN that is not valid is never written to the logs. A request body larger than 1024 bytes once decoded is summarized (number of keys and the first 256 characters) in the in-memory log and `/api/logs`; a normal body stays a JSON object.
 
 ## Troubleshooting
@@ -552,8 +560,8 @@ Due to BLE's power-saving design, Tesla vehicles may terminate connections after
 | Symptom | Cause | What to do |
 |---|---|---|
 | HTTP 503, `"reason":"invalid request body: ..."` | The body of a command is invalid (missing key, wrong type, value out of range). The command is refused **before** it is queued, with or without `wait`; the text after the colon names the key. | Fix the body as described in [Vehicle Commands](#vehicle-commands). Wimaha 2.3.0 reported such a body as a success. |
-| HTTP 503, `"reason":"Vehicle is not in range: invalid VIN (...)"` (since the unreleased change) | The VIN of the URL is not 17 characters of digits and capital letters without I, O and Q. The vehicle is not contacted. | Fix the VIN. With `wait=false`, such a request used to be answered `200` and fail in the background; it is now refused at once. |
-| HTTP 503, `"reason":"invalid request body: larger than 65536 bytes"` or `"... could not be read"` (since the unreleased change) | The body of a command is larger than 64 KiB, or the connection broke before it was received in full. Nothing is sent to the vehicle. | Send the small JSON body described in [Vehicle Commands](#vehicle-commands) and retry. |
+| HTTP 503, `"reason":"Vehicle is not in range: invalid VIN (...)"` (since 2.5.0-tb.3) | The VIN of the URL is not 17 characters of digits and capital letters without I, O and Q. The vehicle is not contacted. | Fix the VIN. With `wait=false`, such a request used to be answered `200` and fail in the background; it is now refused at once. |
+| HTTP 503, `"reason":"invalid request body: larger than 65536 bytes"` or `"... could not be read"` (since 2.5.0-tb.3) | The body of a command is larger than 64 KiB, or the connection broke before it was received in full. Nothing is sent to the vehicle. | Send the small JSON body described in [Vehicle Commands](#vehicle-commands) and retry. |
 | HTTP 401, `"reason":"unauthorized"`, `WWW-Authenticate` header | `apiToken` is set and the request carries no valid token. | Send `Authorization: Bearer <token>` (or HTTP Basic with the token as password for pages and `/api/logs`). For the Jeedom plugin, enter the same value in its **Jeton d'API du proxy** setting and click **Tester**. A client that cannot send it (evcc `tesla-ble` template) stops working: unset `apiToken` and restart the proxy. |
 | The proxy stops at startup, the log says `Cannot start with this Bluetooth adapter` and `invalid btAdapter "..."` | `btAdapter` is not `hci0` to `hci15` (lower case, no leading zero). With `restart: always` the container restarts in a loop. | Fix or empty `btAdapter` (see [environment variables](docs/environment_variables.md#btadapter)), then recreate the container. |
 | The proxy stops at startup, the log says `Bluetooth adapter "hciN" (btAdapter) cannot be opened` | The adapter does not exist or cannot be opened. | Check the names with `btmgmt info` or `hciconfig -a`. If the message mentions `CAP_NET_ADMIN`, grant the capability (`cap_add: NET_ADMIN` with Docker, or the `setcap` command shown in the message). |
@@ -582,5 +590,9 @@ By default the proxy keeps the Bluetooth adapter for itself while it runs, so ot
 The proxy rejects state-changing requests that a browser sends from another website, so a page you visit cannot change your keys or send commands to the car. If you open the dashboard through a reverse proxy over plain HTTP that rewrites the `Host` header, your own requests can look cross-site too. Set the [`trustedOrigins`](docs/environment_variables.md#trustedorigins) environment variable to the address you open in the browser, e.g. `trustedOrigins=http://nas.local:8080`. Over HTTPS this is not needed.
 
 The same applies to custom web pages or browser tools that call the API with `POST` from another origin: they get `403` unless their origin is listed in `trustedOrigins`.
+
+*(since 2.5.0-tb.3)*
+
+A `GET` of `vehicle_data?wakeup=true` that comes from another website gets the same `403`, because it wakes the vehicle; reading data without `wakeup=true` is not affected. A web page of your own that needs the wake-up must have its origin in `trustedOrigins`.
 
 The key management endpoints `/gen_keys` and `/remove_keys` accept `POST` only. Scripts that called them with `GET`, as older versions allowed, must switch to `POST`.

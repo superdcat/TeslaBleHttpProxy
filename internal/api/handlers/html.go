@@ -67,6 +67,11 @@ func ShowDashboard(html fs.FS) http.HandlerFunc {
 }
 
 func GenKeys(w http.ResponseWriter, r *http.Request) {
+	// fork: UC1026 — a form that cannot be read in full generates no key
+	if err := parseKeyForm(r); err != nil {
+		refuseKeyForm(w, r, "GenKeys", genKeysFormError, err)
+		return
+	}
 	// Get role from the form body
 	role := r.FormValue("role")
 	if role == "" {
@@ -114,6 +119,11 @@ func GenKeys(w http.ResponseWriter, r *http.Request) {
 }
 
 func RemoveKeys(w http.ResponseWriter, r *http.Request) {
+	// fork: UC1026 — a form that cannot be read in full removes no key
+	if err := parseKeyForm(r); err != nil {
+		refuseKeyForm(w, r, "RemoveKeys", removeKeysFormError, err)
+		return
+	}
 	// Get role from the form body
 	role := r.FormValue("role")
 

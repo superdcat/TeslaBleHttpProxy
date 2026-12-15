@@ -336,7 +336,7 @@ func VehicleData(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cacheTime := time.Duration(config.AppConfig.VehicleDataCacheTime) * time.Second
-	fetchVehicleData(r.Context(), bc, vin, endpoints, cacheTime, r.URL.Query().Get("wakeup") == "true", &response)
+	fetchVehicleData(r.Context(), bc, vin, endpoints, cacheTime, WakeupRequested(r), &response) // fork: UC1026 — one rule for "wake the vehicle"
 }
 
 // fetchVehicleData fills response with the endpoints: from the cache where an entry is younger

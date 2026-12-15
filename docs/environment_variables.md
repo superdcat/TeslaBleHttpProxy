@@ -43,6 +43,10 @@ You need it in two cases, because the proxy otherwise answers `403 Forbidden`:
 - The dashboard is reached through a reverse proxy over plain HTTP that rewrites the `Host` header (nginx does this by default). Set it to the address you type in the browser, e.g. `http://nas.local:8080`.
 - A custom web page or browser tool on another origin calls the API with `POST`, e.g. a page served from `http://homeserver:3000`. Set it to that page's origin.
 
+*(since 2.5.0-tb.3)*
+
+A cross-site `GET` of `vehicle_data?wakeup=true` (it wakes the vehicle) is refused like a `POST`, so a custom page that sends it needs its origin here too. This reduces the risk and does not close it (a browser sends no `Origin` on a `no-cors` request, and `Sec-Fetch-Site` only to an HTTPS or `localhost` address): only an `apiToken` really protects the proxy.
+
 Case, a trailing slash and the default ports `:80`/`:443` do not matter. Several origins: `trustedOrigins=http://nas.local:8080,https://home.example.com`.
 
 ## connectionTimeout

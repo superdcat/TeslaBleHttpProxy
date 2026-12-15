@@ -5,7 +5,6 @@ package routes
 
 import (
 	"bytes"
-	"errors"
 	"io"
 	"net/http"
 	"time"
@@ -15,12 +14,16 @@ import (
 )
 
 // Delays of the server. There is no WriteTimeout: a command with wait=true may legitimately
-// answer after 90 s.
+// answer after 90 s. The routes that serve pages have a write deadline of their own (pagewrite.go).
 const (
 	ReadHeaderTimeout = 10 * time.Second  // from the connection (or the previous request) to the end of the headers
 	ReadTimeout       = 30 * time.Second  // from the arrival of the request to the end of its body, headers included
 	IdleTimeout       = 120 * time.Second // keep-alive connection with no request (longer than the 90 s of Go clients)
 )
+
+// MaxHeaderBytes bounds the headers of a request (UC1026). net/http adds 4096 bytes of room for
+// the request line, so the effective limit is 64 KiB; above it the answer is 431, before any handler.
+const MaxHeaderBytes = 60 << 10
 
 // NewServer returns the server of the proxy for addr, with its delays and the bound on request bodies.
 func NewServer(addr string, handler http.Handler) *http.Server {
@@ -34,6 +37,7 @@ func newServer(addr string, handler http.Handler, readHeader, read, idle time.Du
 		ReadHeaderTimeout: readHeader,
 		ReadTimeout:       read,
 		IdleTimeout:       idle,
+		MaxHeaderBytes:    MaxHeaderBytes, // fork: UC1026
 	}
 }
 
@@ -51,22 +55,22 @@ func (b bodyError) Close() error             { return nil }
 // up. Depending on the net/http version, its expiry may cancel the context of the request (not
 // observed with Go 1.27, which resets the deadline itself): the deadline is lifted as a
 // precaution once the body is read, so that a command waiting for the vehicle for longer than
-// ReadTimeout is not cut. After a body that was too large it is left in place: the server
-// closes the connection.
+// ReadTimeout is not cut. After a body that could not be read in full (too large, too slow, or
+// shorter than its Content-Length) it is left in place: the server closes the connection, instead
+// of reading the rest of the body without a deadline until the client leaves. // fork: UC1026
 func readRequestBody(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tooLarge := false
+		complete := true
 		if r.Body != nil && r.Body != http.NoBody {
 			raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, handlers.MaxRequestBody))
 			if err != nil {
-				var limit *http.MaxBytesError
-				tooLarge = errors.As(err, &limit)
+				complete = false
 				r.Body = bodyError{err: err}
 			} else {
 				r.Body = io.NopCloser(bytes.NewReader(raw))
 			}
 		}
-		if !tooLarge {
+		if complete {
 			if err := http.NewResponseController(w).SetReadDeadline(time.Time{}); err != nil {
 				logging.Warn("Cannot lift the read deadline: requests longer than ReadTimeout may be cut", "error", err)
 			}
