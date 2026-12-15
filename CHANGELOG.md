@@ -4,6 +4,19 @@ All notable changes are listed here. `Unreleased` is what `main` and the Docker 
 
 ## Unreleased
 
+### Compatibility note
+
+- With `wait=false`, a `command` for a VIN that is not valid is now refused at once with `503` (`Vehicle is not in range: invalid VIN (...)`). Before, it was answered `200` and failed in the background. The same VIN with `wait=true` was already answered `503` after a scan.
+
+### Hardening
+
+- Simultaneous requests of the same kind (same route, same VIN) share one read, and the two routes `body_controller_state` and `connection_status` share the single place in the BLE queue: one read at most is in the BLE queue (all VINs together), and a new read is refused at once with `command queue is full, the vehicle is not reachable at the moment` when two are already waiting. A command no longer waits behind a burst of reads, and reads abandoned by their clients are not sent. A large request body (over 1024 bytes once decoded) is summarized in the in-memory log (`/api/logs`) instead of being kept whole; a normal body stays a JSON object.
+- A VIN that is not 17 characters of digits and capital letters (no I, O, Q) is refused before any scan or queue: `503` `Vehicle is not in range: invalid VIN (3 characters instead of 17)` on `body_controller_state`, `vehicle_data` and `command`; a vehicle not seen (`200`, `rssi` `null`) on `connection_status`; a message on the `send_key` form. The VIN is no longer repeated in a `reason` nor written to the logs.
+- Text taken from the URL (command, endpoint) is shortened to 64 characters in a `reason` and in the logs, non-printable characters are replaced by `?`.
+- The body of a `command` is limited to 64 KiB (`invalid request body: larger than 65536 bytes`); a body that could not be read in full is refused (`invalid request body: could not be read`) instead of being executed; every other request body is limited the same way.
+- HTTP server delays: headers within 10 seconds, request within 30 seconds, keep-alive closed after 120 seconds. No limit on the answer, so `wait=true` commands are not cut.
+- The CI runs the tests with the race detector (job `race`).
+
 ## 2.5.0-tb.1 - 2026-12-15
 
 ### From wimaha 2.4.0 and 2.5.0

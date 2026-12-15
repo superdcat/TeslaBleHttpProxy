@@ -2,11 +2,13 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"time"
 
 	"github.com/gorilla/mux"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
+	"github.com/wimaha/TeslaBleHttpProxy/internal/ble/control"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/logging"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/tesla/commands"
 )
@@ -23,7 +25,7 @@ func ConnectionStatus(w http.ResponseWriter, r *http.Request) {
 	vin := mux.Vars(r)["vin"]
 
 	var response models.Response
-	response.Vin = vin
+	response.Vin = boundedText(vin)
 	response.Command = commands.ConnectionStatusCommand
 
 	SetCacheControl(w, 0)
@@ -34,28 +36,41 @@ func ConnectionStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), connectionStatusTimeout)
+	if problem := vinProblem(vin); problem != "" {
+		// Such a VIN cannot be in range: answered as a vehicle that was not seen, without a scan.
+		logInvalidVIN(r, "ConnectionStatus", problem)
+		body, err := json.Marshal(control.NotSeenConnectionStatus(vin))
+		if err != nil {
+			response.Reason = invalidVINReason(problem)
+			return
+		}
+		response.Result = true
+		response.Reason = "The request was successfully processed."
+		response.Response = body
+		return
+	}
+
+	// Read the variables of the package here: the goroutine of a shared read must not.
+	enqueue, budget := enqueueCommand, connectionStatusTimeout
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	drainBody(r)
-	apiResponse := models.NewApiResponse(ctx)
-	err := enqueueCommand(bc, commands.ConnectionStatusCommand, vin, nil, apiResponse, false)
-	if err == nil {
-		err = waitForCommand(ctx, apiResponse)
-	}
+	outcome, err := readShared(ctx, readKey(commands.ConnectionStatusCommand, vin), bc, budget,
+		readRunner(bc, enqueue, commands.ConnectionStatusCommand, vin))
 	if err != nil {
-		// Queue busy beyond the deadline, or the client hung up.
+		// The client hung up, or its own deadline ended.
 		logging.Debug("Stopped waiting for connection status", "Reason", err)
 		response.Result = false
 		response.Reason = err.Error()
 		return
 	}
 
-	if !apiResponse.Result {
+	if !outcome.result {
 		response.Result = false
-		response.Reason = apiResponse.Error
+		response.Reason = outcome.reason
 		return
 	}
 	response.Result = true
 	response.Reason = "The request was successfully processed."
-	response.Response = apiResponse.Response
+	response.Response = outcome.response
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"embed"
-	"net/http"
 
 	"github.com/wimaha/TeslaBleHttpProxy/config"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/routes"
@@ -53,7 +52,7 @@ func main() {
 	router := routes.SetupRoutes(static, html, config.AppConfig.TrustedOrigins)
 
 	logging.Info("TeslaBleHttpProxy is running!")
-	if err := http.ListenAndServe(config.AppConfig.HttpListenAddress, router); err != nil {
+	if err := routes.NewServer(config.AppConfig.HttpListenAddress, router).ListenAndServe(); err != nil {
 		logging.Fatal("Server failed", "error", err)
 	}
 }

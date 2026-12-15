@@ -6,6 +6,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"strings"
 
 	"github.com/wimaha/TeslaBleHttpProxy/config"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
@@ -210,7 +211,7 @@ func SendKey(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		vin := r.FormValue("VIN")
+		vin := strings.ToUpper(strings.TrimSpace(r.FormValue("VIN"))) // as the refresh form
 		role := r.FormValue("role")
 
 		if vin == "" {
@@ -254,6 +255,16 @@ func SendKey(w http.ResponseWriter, r *http.Request) {
 				activeRole = control.KeyRoleChargingManager
 			}
 			role = activeRole
+		}
+
+		// A VIN that cannot belong to a vehicle costs a BLE scan for nothing (UC1025).
+		if !vinPattern.MatchString(vin) {
+			models.MainMessageStack.Push(models.Message{
+				Title:   "Error",
+				Message: vinFormMessage,
+				Type:    models.Error,
+			})
+			return
 		}
 
 		err := control.SendKeysToVehicle(vin, role)

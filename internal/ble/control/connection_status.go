@@ -47,6 +47,12 @@ func connectionStatusOf(vin string, beacon *ble.ScanResult, operated bool) model
 	return status
 }
 
+// NotSeenConnectionStatus is the connection_status of a vehicle that was not seen, without any
+// scan: what the route answers for a VIN that cannot belong to a vehicle (UC1025).
+func NotSeenConnectionStatus(vin string) models.ConnectionStatus {
+	return connectionStatusOf(vin, nil, false)
+}
+
 // failConnectionStatus answers a connection_status whose scan could not run.
 func failConnectionStatus(response *models.ApiResponse, err error) {
 	logging.Error("Connection status scan failed", "Error", err)

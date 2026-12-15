@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -109,13 +110,38 @@ var enqueueCommand = func(bc *control.BleControl, command string, vin string, bo
 	return bc.PushCommand(command, vin, body, response, autoWakeup)
 }
 
-// maxDrainedBody bounds the rest of a request body read before waiting for the BLE queue.
-const maxDrainedBody = 64 << 10
+// MaxRequestBody bounds a request body: what a command reads, and what the rest of a body read
+// before waiting for the BLE queue may take (UC1025). The largest legitimate body is a few
+// hundred bytes.
+const MaxRequestBody = 64 << 10
+
+var (
+	errBodyTooLarge   = fmt.Errorf("%w: larger than %d bytes", commands.ErrInvalidBody, MaxRequestBody)
+	errBodyUnreadable = fmt.Errorf("%w: could not be read", commands.ErrInvalidBody)
+)
+
+// readCommandBody reads the body of a command, at most MaxRequestBody bytes. A body that is too
+// large, or that could not be received in full, is refused: it is never executed.
+func readCommandBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if r.Body == nil || r.Body == http.NoBody {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBody))
+	if err == nil {
+		return raw, nil
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, errBodyTooLarge
+	}
+	logging.Error("Reading body", "Error", err)
+	return nil, errBodyUnreadable
+}
 
 // drainBody reads the rest of the request body: net/http watches the connection, and cancels
 // the request context when the client hangs up, only once the body has been read to its end.
 func drainBody(r *http.Request) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, maxDrainedBody))
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, MaxRequestBody))
 }
 
 // waitForCommand waits until the BLE queue finished the command or the client stops waiting.
@@ -156,8 +182,8 @@ func Command(w http.ResponseWriter, r *http.Request) {
 	autoWakeup := command != "wake_up"
 
 	var response models.Response
-	response.Vin = vin
-	response.Command = command
+	response.Vin = boundedText(vin)
+	response.Command = boundedText(command)
 
 	defer commonDefer(w, &response)
 
@@ -166,9 +192,13 @@ func Command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	//Body
+	//Body: read in full, bounded, then decoded
 	var body map[string]interface{} = nil
-	decodeErr := json.NewDecoder(r.Body).Decode(&body)
+	raw, readErr := readCommandBody(w, r)
+	var decodeErr error
+	if readErr == nil {
+		decodeErr = json.NewDecoder(bytes.NewReader(raw)).Decode(&body)
+	}
 	unreadable := decodeErr != nil && !errors.Is(decodeErr, io.EOF)
 	if unreadable && !strings.Contains(decodeErr.Error(), "cannot unmarshal bool") {
 		logging.Error("Decoding body", "Error", decodeErr)
@@ -183,8 +213,17 @@ func Command(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !commands.IsSupportedCommand(command) {
-		logging.Error("Command not supported", "Command", command)
-		response.Reason = fmt.Sprintf("The command \"%s\" is not supported.", command)
+		logging.Error("Command not supported", "Command", boundedText(command))
+		response.Reason = fmt.Sprintf("The command \"%s\" is not supported.", boundedText(command))
+		response.Result = false
+		return
+	}
+
+	// A body that is too large or was not received in full is refused, also for a command
+	// that takes no body: what was cut short is never executed.
+	if readErr != nil {
+		logging.Error("Invalid request body", "Command", command, "Error", readErr)
+		response.Reason = readErr.Error()
 		response.Result = false
 		return
 	}
@@ -201,13 +240,21 @@ func Command(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A VIN that cannot belong to a vehicle is refused at once, with wait=false too: queuing it
+	// would cost a scan and answer a success that cannot happen.
+	if problem := vinProblem(vin); problem != "" {
+		logInvalidVIN(r, "Command", problem)
+		response.Reason = invalidVINReason(problem)
+		response.Result = false
+		return
+	}
+
 	// Complete the validated body once (e.g. the id of add_charge_schedule), so that the retries
 	// of the queued command all replay the same body.
 	body = commands.PrepareCommandBody(command, body)
 
 	if wait {
 		ctx := r.Context()
-		drainBody(r)
 		apiResponse := models.NewApiResponse(ctx)
 		err := enqueueCommand(bc, command, vin, body, apiResponse, autoWakeup)
 		if err == nil {
@@ -263,13 +310,13 @@ func VehicleData(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var response models.Response
-	response.Vin = vin
-	response.Command = command
+	response.Vin = boundedText(vin)
+	response.Command = boundedText(command)
 
 	for _, endpoint := range endpoints {
 		if !commands.IsSupportedEndpoint(endpoint) {
-			logging.Error("Endpoint not supported", "Endpoint", endpoint)
-			response.Reason = fmt.Sprintf("The endpoint \"%s\" is not supported.", endpoint)
+			logging.Error("Endpoint not supported", "Endpoint", boundedText(endpoint))
+			response.Reason = fmt.Sprintf("The endpoint \"%s\" is not supported.", boundedText(endpoint))
 			response.Result = false
 			commonDefer(w, &response)
 			return
@@ -280,6 +327,11 @@ func VehicleData(w http.ResponseWriter, r *http.Request) {
 
 	bc := bleControl(&response)
 	if bc == nil {
+		return
+	}
+	if problem := vinProblem(vin); problem != "" {
+		logInvalidVIN(r, "VehicleData", problem)
+		response.Reason = invalidVINReason(problem)
 		return
 	}
 
@@ -428,7 +480,7 @@ func BodyControllerState(w http.ResponseWriter, r *http.Request) {
 	vin := params["vin"]
 
 	var response models.Response
-	response.Vin = vin
+	response.Vin = boundedText(vin)
 	response.Command = commands.BodyControllerStateCommand
 
 	defer commonDefer(w, &response)
@@ -437,43 +489,89 @@ func BodyControllerState(w http.ResponseWriter, r *http.Request) {
 	if bc == nil {
 		return
 	}
+	if problem := vinProblem(vin); problem != "" {
+		logInvalidVIN(r, "BodyControllerState", problem)
+		response.Reason = invalidVINReason(problem)
+		return
+	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), bodyControllerStateTimeout)
+	// Read the variables of the package here: the goroutine of a shared read must not.
+	enqueue, budget := enqueueCommand, bodyControllerStateTimeout
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	drainBody(r)
-	apiResponse := models.NewApiResponse(ctx)
-	err := enqueueCommand(bc, commands.BodyControllerStateCommand, vin, nil, apiResponse, false)
-	if err == nil {
-		err = waitForCommand(ctx, apiResponse)
-	}
+	outcome, err := readShared(ctx, readKey(commands.BodyControllerStateCommand, vin), bc, budget,
+		readRunner(bc, enqueue, commands.BodyControllerStateCommand, vin))
 	if err != nil {
-		// Queue busy beyond the deadline, or the client hung up.
+		// The client hung up, or its own deadline ended.
 		logging.Debug("Stopped waiting for body controller state", "Reason", err)
 		response.Result = false
 		response.Reason = err.Error()
 		return
 	}
 
-	if !apiResponse.Result {
+	if !outcome.result {
 		response.Result = false
-		response.Reason = apiResponse.Error
+		response.Reason = outcome.reason
 		return
 	}
 	bodyControllerCacheMux.Lock()
-	bodyControllerCache[vin] = &vehicleDataCacheEntry{data: apiResponse.Response, timestamp: time.Now()}
+	bodyControllerCache[vin] = &vehicleDataCacheEntry{data: outcome.response, timestamp: time.Now()}
 	bodyControllerCacheMux.Unlock()
 	SetCacheControl(w, config.AppConfig.CacheMaxAge)
 	response.Result = true
 	response.Reason = "The request was successfully processed."
-	response.Response = apiResponse.Response
+	response.Response = outcome.response
+}
+
+// readRunner returns the read of command for vin that a shared read runs: it queues the command
+// without body and waits for the BLE queue to finish it. The second result closes when the queue
+// released the command, which happens even when nobody waits for it any more.
+func readRunner(bc *control.BleControl, enqueue func(*control.BleControl, string, string, map[string]interface{}, *models.ApiResponse, bool) error, command, vin string) func(context.Context) (readOutcome, <-chan struct{}) {
+	return func(ctx context.Context) (readOutcome, <-chan struct{}) {
+		apiResponse := models.NewApiResponse(ctx)
+		if err := enqueue(bc, command, vin, nil, apiResponse, false); err != nil {
+			closed := make(chan struct{})
+			close(closed) // the queue refused it: it holds nothing
+			return readOutcome{reason: err.Error()}, closed
+		}
+		if err := waitForCommand(ctx, apiResponse); err != nil {
+			// Queue busy beyond the deadline, or every client hung up.
+			return readOutcome{reason: err.Error()}, apiResponse.Done()
+		}
+		if !apiResponse.Result {
+			return readOutcome{reason: apiResponse.Error}, apiResponse.Done()
+		}
+		return readOutcome{result: true, response: apiResponse.Response}, apiResponse.Done()
+	}
 }
 
 func logRequest(r *http.Request, handler string) {
-	logging.Debug("Received HTTP request", "Handler", handler, "Method", r.Method, "Endpoint", r.URL, "Client", r.RemoteAddr)
+	logging.Debug("Received HTTP request", "Handler", handler, "Method", r.Method, "Endpoint", requestURL(r), "Client", r.RemoteAddr)
 }
 
+// maxLoggedBody is the size above which a request body is summarized in the in-memory log
+// instead of being kept as a map (the ring keeps thousands of entries).
+const maxLoggedBody = 1024
+
+// maxLoggedBodyRunes bounds the summary of a large body.
+const maxLoggedBodyRunes = 256
+
 func logRequestWithBody(r *http.Request, handler string, body map[string]interface{}) {
-	logging.Debug("Received HTTP request", "Handler", handler, "Method", r.Method, "Endpoint", r.URL, "Client", r.RemoteAddr, "Body", body)
+	logging.Debug("Received HTTP request", "Handler", handler, "Method", r.Method, "Endpoint", requestURL(r), "Client", r.RemoteAddr, "Body", loggedBody(body))
+}
+
+// loggedBody returns body unchanged when it is small, so that /api/logs keeps a JSON object;
+// otherwise a bounded text with the number of keys.
+func loggedBody(body map[string]interface{}) interface{} {
+	if len(body) == 0 {
+		return body
+	}
+	text := fmt.Sprint(body)
+	if len(text) <= maxLoggedBody {
+		return body
+	}
+	return fmt.Sprintf("%d keys: %s", len(body), boundRunes(text, maxLoggedBodyRunes))
 }
 
 func SetCacheControl(w http.ResponseWriter, maxAge int) {

@@ -50,6 +50,25 @@ jobs:
     - name: Cross-build linux/arm/v6
       run: CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=6 go build -o /dev/null .
 
+  race:
+    name: Race detector
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        persist-credentials: false
+
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+      id: go
+
+    # The shared reads, the log storage and the loop of the BLE queue run in several goroutines.
+    - name: Test with the race detector
+      run: go test -race ./...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest

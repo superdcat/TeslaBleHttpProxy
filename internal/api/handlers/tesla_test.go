@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wimaha/TeslaBleHttpProxy/config"
+	"github.com/wimaha/TeslaBleHttpProxy/internal/api/handlers"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/models"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/api/routes"
 	"github.com/wimaha/TeslaBleHttpProxy/internal/ble/control"
@@ -48,16 +49,32 @@ func startProxy(t *testing.T, vin string) *proxy {
 		return c, false, nil
 	})
 	bc.Timing = control.Timing{LoopDelay: time.Millisecond, RetryDelay: time.Millisecond, ConnectionTimeout: 200 * time.Millisecond}
-	go bc.Loop()
+	loopDone := make(chan struct{})
+	go func() { defer close(loopDone); bc.Loop() }()
 
 	previous := control.Replace(bc)
 	server := httptest.NewServer(routes.SetupRoutes(fstest.MapFS{}, os.DirFS("../../.."), nil))
 	t.Cleanup(func() {
 		server.Close()
 		control.Replace(previous)
-		bc.Stop()
+		stopLoop(t, bc, loopDone)
 	})
 	return &proxy{t: t, car: car, server: server}
+}
+
+// stopLoop stops the BLE loop of a test, waits for it, and for the shared reads it left (UC1025: a
+// read keeps its place in the group until the queue released its command).
+func stopLoop(t *testing.T, bc *control.BleControl, loopDone <-chan struct{}) {
+	t.Helper()
+	bc.Stop()
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		t.Error("the BLE loop did not stop")
+	}
+	if !handlers.WaitNoReadInFlight(2 * time.Second) {
+		t.Errorf("%d shared read(s) still in flight", handlers.ReadsInFlight())
+	}
 }
 
 func (p *proxy) do(method, path, body string) (int, models.Response) {

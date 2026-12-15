@@ -334,3 +334,79 @@ func TestDependabotWatchesActionsModulesAndBuilder(t *testing.T) {
 		}
 	}
 }
+
+const ciWorkflow = ".github/workflows/default.yml"
+
+// jobBlocks splits a workflow into its jobs (two-space-indented keys under "jobs:").
+func jobBlocks(src string) map[string][]string {
+	blocks := map[string][]string{}
+	jobKey := regexp.MustCompile(`^  ([a-z][a-z0-9_-]*):\s*$`)
+	inJobs, current := false, ""
+	for _, line := range strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "jobs:") {
+			inJobs = true
+			continue
+		}
+		if !inJobs {
+			continue
+		}
+		if m := jobKey.FindStringSubmatch(line); m != nil {
+			current = m[1]
+			continue
+		}
+		if current != "" {
+			blocks[current] = append(blocks[current], strings.TrimSpace(line))
+		}
+	}
+	return blocks
+}
+
+// usesLines returns the pinned actions of a job.
+func usesLines(lines []string) []string {
+	var uses []string
+	for _, line := range lines {
+		if rest, ok := strings.CutPrefix(line, "- uses: "); ok {
+			uses = append(uses, rest)
+		} else if rest, ok := strings.CutPrefix(line, "uses: "); ok {
+			uses = append(uses, rest)
+		}
+	}
+	return uses
+}
+
+// UC1025 AC5: the race detector runs in CI (it needs CGO, which a developer machine may not
+// have), as a job of the workflow that the release gate waits for, with the same pinned actions as
+// the build job.
+func TestCIRunsRaceDetector(t *testing.T) {
+	jobs := jobBlocks(readRepoFile(t, ciWorkflow))
+	race, ok := jobs["race"]
+	if !ok {
+		t.Fatalf("%s has no race job", ciWorkflow)
+	}
+	if !contains(race, "run: go test -race ./...") {
+		t.Errorf("the race job does not run \"go test -race ./...\"")
+	}
+	if got, want := usesLines(race), usesLines(jobs["build"]); len(want) == 0 || strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("the race job uses %q, the build job %q: the pinned actions must be the same", got, want)
+	}
+	for _, line := range race {
+		if strings.Contains(line, "CGO_ENABLED=0") || strings.HasPrefix(line, "continue-on-error") {
+			t.Errorf("the race job must run with CGO and fail the workflow: %q", line)
+		}
+	}
+	if !strings.Contains(readRepoFile(t, publishWorkflow), "default.yml") {
+		t.Errorf("%s no longer calls %s: the race job would not gate the release", publishWorkflow, ciWorkflow)
+	}
+}
+
+// main.go serves through routes.NewServer (read delays, bound on bodies), never through the
+// default http.ListenAndServe.
+func TestMainUsesRoutesNewServer(t *testing.T) {
+	src := readRepoFile(t, "main.go")
+	if !strings.Contains(src, "routes.NewServer(") {
+		t.Error("main.go does not call routes.NewServer(")
+	}
+	if strings.Contains(src, "http.ListenAndServe") {
+		t.Error("main.go calls http.ListenAndServe")
+	}
+}

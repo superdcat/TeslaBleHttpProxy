@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,15 +25,48 @@ type enqueueFunc = func(ctx context.Context, command string, vin string, body ma
 // no longer passes to the queue.
 func useQueue(t *testing.T, enqueue enqueueFunc) {
 	t.Helper()
-	previousInstance, previousEnqueue := control.Instance(), enqueueCommand
-	t.Cleanup(func() { control.Replace(previousInstance); enqueueCommand = previousEnqueue })
+	previousInstance, previousEnqueue, previousReads := control.Instance(), enqueueCommand, queuedReads
+	// fork: UC1025 — a read keeps its place in the group until the queue releases its command: the
+	// stubs never do, so each test gets its own group and ends the responses it was given.
+	reads := newReadGroup(maxQueuedReads)
+	queuedReads = reads
+	var mu sync.Mutex
+	var responses []*models.ApiResponse
+	t.Cleanup(func() {
+		mu.Lock()
+		for _, r := range responses {
+			r.Finish()
+		}
+		mu.Unlock()
+		waitNoReadInFlight(t, reads)
+		control.Replace(previousInstance)
+		enqueueCommand = previousEnqueue
+		queuedReads = previousReads
+	})
 	control.Replace(&control.BleControl{}) // only checked for nil by the handlers
 	enqueueCommand = func(_ *control.BleControl, command string, vin string, body map[string]interface{}, response *models.ApiResponse, autoWakeup bool) error {
 		ctx := context.Background()
-		if response != nil && response.Ctx != nil {
-			ctx = response.Ctx
+		if response != nil {
+			mu.Lock()
+			responses = append(responses, response)
+			mu.Unlock()
+			if response.Ctx != nil {
+				ctx = response.Ctx
+			}
 		}
 		return enqueue(ctx, command, vin, body, response, autoWakeup)
+	}
+}
+
+// waitNoReadInFlight waits until no shared read goroutine is left in g.
+func waitNoReadInFlight(t *testing.T, g *readGroup) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for g.inFlight() > 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := g.inFlight(); n > 0 {
+		t.Errorf("%d shared read(s) still in flight", n)
 	}
 }
 
@@ -116,6 +150,8 @@ func TestWaitingHandlersStopWhenClientHangsUp(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("the handler still waits 1 s after the client hung up")
 			}
+			// fork: UC1025 — une lecture garde sa place jusqu'à ce que la file libère la commande
+			response.Finish()
 			if rec.Code != http.StatusServiceUnavailable || rec.Body.String() != tt.want {
 				t.Errorf("got %d %s, want 503 %s", rec.Code, rec.Body.String(), tt.want)
 			}
@@ -127,7 +163,6 @@ func TestWaitingHandlersStopWhenClientHangsUp(t *testing.T) {
 			if n := runtime.NumGoroutine(); n > baseline {
 				t.Errorf("%d goroutine(s) left after the hang-up", n-baseline)
 			}
-			response.Finish() // the queue reaches the command later: nobody to release, no panic
 		})
 	}
 }

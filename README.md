@@ -37,6 +37,7 @@ The program stores the received requests in a queue and processes them one by on
   - [Version of Proxy](#version-of-proxy)
   - [Capabilities of Proxy (superdcat fork)](#capabilities-of-proxy-superdcat-fork)
   - [Status of Proxy and Vehicles](#status-of-proxy-and-vehicles)
+  - [Request limits (superdcat fork)](#request-limits-superdcat-fork)
 - [Troubleshooting](#troubleshooting)
 
 ## How to install
@@ -424,6 +425,10 @@ The body controller state is fetched from the vehicle and returnes the state of 
 
 The request goes through the same queue as commands, so there is only ever one Bluetooth connection to the vehicle. If a connection is already open, it is answered on it right away. If the proxy is busy with another command (for example retrying while the vehicle is out of range), the request waits for at most 15 seconds and then answers with an error.
 
+*(unreleased)*
+
+In this fork, requests for the same VIN made while a read is in progress **share its answer** instead of queuing again: twenty clients polling at once cause one read of the vehicle, and all get the same answer (a client that arrives when the 15 seconds of that read are nearly spent gets its own read). At most one read is in the BLE queue at a time (all VINs together), so a command waits behind one read at most (a read of a vehicle out of range lasts about 6 seconds), and beyond two reads waiting for their turn a new read is refused at once with `503` and `command queue is full, the vehicle is not reachable at the moment`. A read abandoned by every client is not sent. A VIN that is not valid is refused at once (see [Request limits](#request-limits-superdcat-fork)).
+
 - `vehicleLockState`
   - `VEHICLELOCKSTATE_UNLOCKED`
   - `VEHICLELOCKSTATE_LOCKED`
@@ -464,13 +469,21 @@ The request goes through the BLE command queue and makes **one scan** of the rad
 - `rssi`: signal strength in dBm (about -30 very close, -100 very weak), or `null`.
 - `operated`: `true` when the proxy already holds a connection to this vehicle (the connection of a command that keeps it open for about 29 seconds, or `connectionTimeout`; not `body_controller_state`, whose VCSEC connection is closed right away, so `operated` is never `true` just after a `body_controller_state`): it then answers without scanning, with the scan that opened that connection, so `rssi` can be as old as the connection hold (29 seconds by default, `connectionTimeout`).
 
-**Vehicle not seen** (`200`, `result` true): `connectable` `false`, `address` and `rssi` `null`, `operated` `false`, and `local_name` is the name expected for the VIN (a wrong VIN shows up here: it is not validated). **`rssi: null` is the rule to read a vehicle as out of range.** It takes the whole scan window (up to `scanTimeout`; about 6 seconds in total with the queue loop).
+**Vehicle not seen** (`200`, `result` true): `connectable` `false`, `address` and `rssi` `null`, `operated` `false`, and `local_name` is the name expected for the VIN (a VIN that does not exist shows up here). **`rssi: null` is the rule to read a vehicle as out of range.** It takes the whole scan window (up to `scanTimeout`; about 6 seconds in total with the queue loop).
+
+*(unreleased)*
+
+A VIN that cannot belong to a vehicle (not 17 characters of digits and capital letters without I, O and Q) is answered as a vehicle that was not seen **at once, without a scan**.
 
 Errors (`503`, `result` false): `BleControl is not initialized. Maybe private.pem is missing.`; `context deadline exceeded` (queue busy, or the 15 seconds elapsed during the scan: **it never means that the vehicle is out of range**, a vehicle that is not seen answers `200`); `context canceled` (the client hung up); `failed to scan for vehicle: <error>` (Bluetooth adapter or scan error). With a `scanTimeout` above about 13 seconds, a vehicle that is not seen answers `503 context deadline exceeded`.
 
 Differences with Lenart12/TeslaBleHttpProxy: same route and same five fields, but the proxy does not retry a failed scan; when the open connection belongs to another VIN it is closed, then the vehicle is scanned; the answer is never cached; a request that ends is never reported as "not seen"; the scan lasts 5 seconds when `scanTimeout` is 0 (Lenart12 scans without end). `POST .../command/connection_status` still answers `not supported`.
 
-**Load and security.** Each call occupies the queue for about 1 second (queue loop) plus the scan (up to `scanTimeout` when the vehicle is not seen, about 6 seconds in total), during which no command is sent. Without `apiToken`, anyone who can reach the proxy can fill the 50 places of the queue: about 5 minutes without any other command (an unlock included), the same order of magnitude as `body_controller_state`. **Set `apiToken`** (a Bearer is then required) and poll sparingly (once per minute is plenty). Probing two VINs alternately closes the open connection each time and forces reconnections for the commands that follow.
+**Load and security.** Each scan occupies the queue for about 1 second (queue loop) plus the scan (up to `scanTimeout` when the vehicle is not seen, about 6 seconds in total), during which no command is sent. Without `apiToken`, anyone who can reach the proxy can send many requests. **Set `apiToken`** (a Bearer is then required) and poll sparingly (once per minute is plenty). Probing two VINs alternately closes the open connection each time and forces reconnections for the commands that follow.
+
+*(unreleased)*
+
+Calls for the same VIN that overlap share one scan, at most one scan is in the queue at a time and a third waiting scan is refused at once (see [Request limits](#request-limits-superdcat-fork)): a burst of `body_controller_state` or `connection_status` scans no longer fills the 50 places of the queue (it could in about 5 minutes before; `vehicle_data` and the dashboard refresh are neither shared nor capped), and a command waits behind one scan at most.
 
 ### Version of Proxy
 
@@ -512,6 +525,18 @@ To fetch current `charge_state` and `climate_state` for the dashboard (bypasses 
 
 **Login (superdcat fork):** with an [`apiToken`](#authentication-optional-superdcat-fork) set, the dashboard and these two endpoints require HTTP Basic authentication (any user name, the token as password), like `/api/logs`. Without it, like the rest of the API, they have no authentication: anyone who can reach the proxy on your network can see the VIN, battery, charging and climate data, and can wake the vehicle or send commands. Only websites opened in a browser are blocked from doing this (see [Dashboard buttons return 403 Forbidden](#dashboard-buttons-return-403-forbidden)). Run the proxy only in a network you trust, and do not expose its port to the internet; if you need remote access, put it behind a VPN or a reverse proxy with authentication.
 
+### Request limits (superdcat fork)
+
+*(unreleased)*
+
+Limits that protect the BLE queue and the proxy from requests that cannot be useful. Routes, verbs, fields and HTTP codes of the API do not change; only requests that were wrong or abusive are answered differently.
+
+- **VIN.** `body_controller_state`, `vehicle_data`, `command` and `connection_status` check the VIN before any scan or queue: 17 characters, digits and capital letters except `I`, `O` and `Q` (the check digit is not verified). The `reason` never repeats the VIN, only what is wrong with it: `Vehicle is not in range: invalid VIN (3 characters instead of 17)` or `Vehicle is not in range: invalid VIN (character 9 is not allowed)`, with `503` (the start of the text is the one of a vehicle out of range, which clients already handle). It applies to a `command` with `wait=false` too, which used to answer `200` and fail in the background. `connection_status` answers a vehicle that was not seen (`200`, `rssi` `null`) without scanning. The dashboard form of `send_key` refuses it with a message; a VIN in lower case is not converted on the API routes (a vehicle is never found under it). Without a key, `BleControl is not initialized. Maybe private.pem is missing.` stays the answer.
+- **Shared reads.** See [Body Controller State](#body-controller-state) and [Connection Status](#connection-status-superdcat-fork): one read for simultaneous requests of the same VIN, one read in the BLE queue at a time, two waiting at most. `vehicle_data` and the dashboard refresh are neither shared nor capped.
+- **Request bodies.** A body is read in full and limited to 65 536 bytes (`64 KiB`; the largest legitimate body is a few hundred bytes). A `command` with a larger body, or whose body was not received in full, is refused with `503` and `invalid request body: larger than 65536 bytes` or `invalid request body: could not be read`, also for a command that takes no body: nothing cut short is executed.
+- **Server delays.** The HTTP headers must arrive within 10 seconds, the whole request within 30 seconds, and a keep-alive connection with no request is closed after 120 seconds. There is no limit on the answer, because a command with `wait=true` may wait up to 90 seconds for the vehicle.
+- **Logs.** Text taken from the URL (command, endpoint) is shortened to 64 characters in a `reason` and non-printable characters are replaced by `?`; a VIN that is not valid is never written to the logs. A request body larger than 1024 bytes once decoded is summarized (number of keys and the first 256 characters) in the in-memory log and `/api/logs`; a normal body stays a JSON object.
+
 ## Troubleshooting
 
 ### Vehicle Requirements
@@ -527,6 +552,8 @@ Due to BLE's power-saving design, Tesla vehicles may terminate connections after
 | Symptom | Cause | What to do |
 |---|---|---|
 | HTTP 503, `"reason":"invalid request body: ..."` | The body of a command is invalid (missing key, wrong type, value out of range). The command is refused **before** it is queued, with or without `wait`; the text after the colon names the key. | Fix the body as described in [Vehicle Commands](#vehicle-commands). Wimaha 2.3.0 reported such a body as a success. |
+| HTTP 503, `"reason":"Vehicle is not in range: invalid VIN (...)"` (since the unreleased change) | The VIN of the URL is not 17 characters of digits and capital letters without I, O and Q. The vehicle is not contacted. | Fix the VIN. With `wait=false`, such a request used to be answered `200` and fail in the background; it is now refused at once. |
+| HTTP 503, `"reason":"invalid request body: larger than 65536 bytes"` or `"... could not be read"` (since the unreleased change) | The body of a command is larger than 64 KiB, or the connection broke before it was received in full. Nothing is sent to the vehicle. | Send the small JSON body described in [Vehicle Commands](#vehicle-commands) and retry. |
 | HTTP 401, `"reason":"unauthorized"`, `WWW-Authenticate` header | `apiToken` is set and the request carries no valid token. | Send `Authorization: Bearer <token>` (or HTTP Basic with the token as password for pages and `/api/logs`). For the Jeedom plugin, enter the same value in its **Jeton d'API du proxy** setting and click **Tester**. A client that cannot send it (evcc `tesla-ble` template) stops working: unset `apiToken` and restart the proxy. |
 | The proxy stops at startup, the log says `Cannot start with this Bluetooth adapter` and `invalid btAdapter "..."` | `btAdapter` is not `hci0` to `hci15` (lower case, no leading zero). With `restart: always` the container restarts in a loop. | Fix or empty `btAdapter` (see [environment variables](docs/environment_variables.md#btadapter)), then recreate the container. |
 | The proxy stops at startup, the log says `Bluetooth adapter "hciN" (btAdapter) cannot be opened` | The adapter does not exist or cannot be opened. | Check the names with `btmgmt info` or `hciconfig -a`. If the message mentions `CAP_NET_ADMIN`, grant the capability (`cap_add: NET_ADMIN` with Docker, or the `setcap` command shown in the message). |

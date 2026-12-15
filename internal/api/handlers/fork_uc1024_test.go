@@ -113,14 +113,15 @@ func fullQueue(t *testing.T) (server *httptest.Server, vin string) {
 		return nil, false, errors.New("not reachable")
 	})
 	bc.Timing = control.Timing{LoopDelay: time.Millisecond, RetryDelay: time.Millisecond, ConnectionTimeout: time.Second}
-	go bc.Loop()
+	loopDone := make(chan struct{})
+	go func() { defer close(loopDone); bc.Loop() }()
 	previous := control.Replace(bc)
 	server = httptest.NewServer(routes.SetupRoutes(fstest.MapFS{}, fstest.MapFS{}, nil))
 	t.Cleanup(func() {
 		close(release)
 		server.Close()
 		control.Replace(previous)
-		bc.Stop()
+		stopLoop(t, bc, loopDone)
 	})
 
 	// The first command is taken by the loop, which then blocks in the dial; fifty more fill the queue.

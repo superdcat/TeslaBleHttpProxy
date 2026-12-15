@@ -4,6 +4,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -135,5 +137,38 @@ func TestLoadConfigRecommendsAPIToken(t *testing.T) {
 		if !strings.Contains(apiTokenRecommendation, name) {
 			t.Errorf("recommendation does not mention %s", name)
 		}
+	}
+}
+
+// UC1025 AC6: the three texts that recommend apiToken (the log line, the README and the
+// environment variables page) name the same personal endpoints.
+func TestAPITokenRecommendationTextsCitePersonalEndpoints(t *testing.T) {
+	texts := map[string]string{"log line": apiTokenRecommendation}
+	for name, path := range map[string]string{
+		"README.md":                     filepath.Join("..", "README.md"),
+		"docs/environment_variables.md": filepath.Join("..", "docs", "environment_variables.md"),
+	} {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The line that recommends the token and names the endpoints, not the whole file.
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.Contains(strings.ToLower(line), "token") && strings.Contains(line, "location_data") &&
+				strings.Contains(line, "charge_schedule_data") && strings.Contains(line, "preconditioning_schedule_data") {
+				texts[name] = line
+				break
+			}
+		}
+	}
+	for name, text := range texts {
+		for _, endpoint := range []string{"location_data", "charge_schedule_data", "preconditioning_schedule_data"} {
+			if !strings.Contains(text, endpoint) {
+				t.Errorf("%s does not mention %s", name, endpoint)
+			}
+		}
+	}
+	if len(texts) != 3 {
+		t.Errorf("found %d of the 3 texts: a text that recommends the token and names the three endpoints is missing", len(texts))
 	}
 }
