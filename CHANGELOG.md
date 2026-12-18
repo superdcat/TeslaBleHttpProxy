@@ -4,9 +4,9 @@ All notable changes are listed here. `Unreleased` is what `main` and the Docker 
 
 ## Unreleased
 
-## 2.5.0-tb.3 - 2026-12-16
+## 2.5.0-tb.4 - 2026-12-18
 
-`2.5.0-tb.2` was tagged before its release notes were written and was not published: everything below, including what was prepared for it, is first published in `2.5.0-tb.3`.
+`2.5.0-tb.1`, `2.5.0-tb.2` and `2.5.0-tb.3` were tagged but not published (release notes missing for the first two, a test too slow on Linux for the third): everything below, and the section `2.5.0-tb.1`, is first published in `2.5.0-tb.4`.
 
 ### Compatibility note
 

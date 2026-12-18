@@ -252,9 +252,9 @@ func serveStalled(t *testing.T, timeout time.Duration) (addr string, handlerDone
 	return serveOn(t, srv), done
 }
 
-// readStalled asks for the big file, reads a few KiB, waits for stall, then reads the rest. It
-// returns the bytes read in all, and the error that ended the reading.
-func readStalled(t *testing.T, addr string, stall func()) (int, error) {
+// readStalled asks for the big file, reads a few KiB, waits for stall, then reads at most limit
+// more bytes. It returns the bytes read in all, and the error that ended the reading.
+func readStalled(t *testing.T, addr string, stall func(), limit int64) (int, error) {
 	t.Helper()
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
@@ -282,7 +282,7 @@ func readStalled(t *testing.T, addr string, stall func()) (int, error) {
 		t.Fatal(err)
 	}
 	stall()
-	rest, err := io.Copy(io.Discard, res.Body)
+	rest, err := io.Copy(io.Discard, io.LimitReader(res.Body, limit))
 	return n + int(rest), err
 }
 
@@ -298,12 +298,16 @@ func TestStalledLogsReaderIsCut(t *testing.T) {
 			case <-time.After(20 * time.Second):
 				t.Error("the handler still writes 20 s after the deadline")
 			}
-		})
+		}, bigFile)
 		if err == nil && total == bigFile {
 			t.Errorf("the whole file was read although the client stalled for more than %v", deadline)
 		}
 	})
 	t.Run("witness: no deadline", func(t *testing.T) {
+		// After the stall the witness reads witnessRead more bytes, far above what the 4 KiB socket
+		// buffers hold, but not the whole file: with windows that small, Linux loopback moves about
+		// 50 KB/s, and 64 MiB did not fit in the 60 s of the connection (CI of 2.5.0-tb.3).
+		const witnessRead = 256 << 10
 		addr, handlerDone := serveStalled(t, time.Hour)
 		total, err := readStalled(t, addr, func() {
 			select {
@@ -311,9 +315,9 @@ func TestStalledLogsReaderIsCut(t *testing.T) {
 				t.Error("the handler returned while the client did not read")
 			case <-time.After(3 * deadline):
 			}
-		})
-		if err != nil || total != bigFile {
-			t.Errorf("read %d of %d bytes (%v), want the whole file", total, bigFile, err)
+		}, witnessRead)
+		if err != nil || total != 8<<10+witnessRead {
+			t.Errorf("read %d bytes (%v) after the stall, want %d: the connection was cut without a deadline", total, err, 8<<10+witnessRead)
 		}
 	})
 }
