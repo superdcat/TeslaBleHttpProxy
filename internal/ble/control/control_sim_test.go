@@ -130,6 +130,9 @@ func TestWakeUpStartsWithVCSECOnly(t *testing.T) {
 	mustSucceed(t, send(t, context.Background(), bc, vin1, "wake_up", nil, false))
 
 	wantMethods := []string{"Dial", "StartSession", "Wakeup", "StartSession"}
+	// wait=false: the answer can come before the session upgrade that follows the wake-up (seen
+	// under the race detector in CI), so wait for the calls, then check their exact sequence.
+	eventually(t, "session upgrade after the wake-up", func() bool { return len(car.Methods()) >= len(wantMethods) })
 	if got := car.Methods(); !reflect.DeepEqual(got, wantMethods) {
 		t.Errorf("calls = %v, want %v", got, wantMethods)
 	}
